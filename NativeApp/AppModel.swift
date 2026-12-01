@@ -421,6 +421,33 @@ final class AppModel: ObservableObject {
         selectedSection = .library
     }
 
+    func relinkCompiledApp(_ app: CompiledApp, for gameID: String, to appURL: URL) {
+        guard let gameIndex = games.firstIndex(where: { $0.id == gameID }) else { return }
+        guard let expectedTitleID = NXTitleID.normalize(games[gameIndex].titleID),
+              let appTitleID = NXTitleID.normalize(Bundle(url: appURL)?.object(forInfoDictionaryKey: "DMTitleID") as? String),
+              expectedTitleID == appTitleID,
+              appURL.pathExtension.lowercased() == "app",
+              let bundle = Bundle(url: appURL),
+              let executable = bundle.object(forInfoDictionaryKey: "CFBundleExecutable") as? String,
+              FileManager.default.isExecutableFile(atPath: appURL.appendingPathComponent("Contents/MacOS/\(executable)").path) else {
+            alertMessage = "Choose the matching NXNative game app. Its DMTitleID must match this game and its executable must be present."
+            return
+        }
+
+        let oldPath = app.path
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        if let appIndex = games[gameIndex].compiledApps.firstIndex(where: { $0.id == app.id || $0.path == oldPath }) {
+            games[gameIndex].compiledApps[appIndex].path = appURL.path
+            games[gameIndex].compiledApps[appIndex].version = version
+        } else {
+            games[gameIndex].compiledApps.append(CompiledApp(path: appURL.path, version: version))
+        }
+        if games[gameIndex].builtAppPath == oldPath { games[gameIndex].builtAppPath = appURL.path }
+        if games[gameIndex].managedBuildAppPath == oldPath { games[gameIndex].managedBuildAppPath = appURL.path }
+        _ = saveLibrary()
+        alertMessage = "Updated the app location for \(games[gameIndex].name)."
+    }
+
     func importCompiledApp(_ appURL: URL, saveFolderURL: URL?) {
         let saveAccess = saveFolderURL?.startAccessingSecurityScopedResource() ?? false
         defer { if saveAccess { saveFolderURL?.stopAccessingSecurityScopedResource() } }

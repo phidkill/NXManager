@@ -2482,6 +2482,10 @@ struct GameDetailView: View {
                                 .buttonStyle(.borderedProminent)
                                 .disabled(!FileManager.default.fileExists(atPath: app.fileURL.path))
                                 .help(FileManager.default.fileExists(atPath: app.fileURL.path) ? "Launch this game" : "Game unavailable: its folder or external drive could not be found")
+
+                            Button("Locate…") { locateCompiledApp(app) }
+                                .buttonStyle(.bordered)
+                                .help("Update NXManager with this app's new location")
                                 
                             Button { NSWorkspace.shared.activateFileViewerSelecting([app.fileURL]) } label: {
                                 Image(systemName: "folder")
@@ -2656,6 +2660,22 @@ struct GameDetailView: View {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.png, .jpeg]
         if panel.runModal() == .OK, let url = panel.url { model.setBuildIcon(for: current.id, from: url) }
+    }
+
+    private func locateCompiledApp(_ app: CompiledApp) {
+        let panel = NSOpenPanel()
+        panel.title = "Locate \(app.name)"
+        panel.prompt = "Use This App"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.application]
+        panel.treatsFilePackagesAsDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            model.relinkCompiledApp(app, for: current.id, to: url)
+        }
     }
 }
 
