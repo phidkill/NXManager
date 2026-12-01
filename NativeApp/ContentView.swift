@@ -165,6 +165,7 @@ struct ContentView: View {
                             switch model.selectedSection ?? .library {
                             case .library: libraryView
                             case .importing: ImportView()
+                            case .transfers: TransfersView()
                             case .controller: ControllerView()
                             case .settings: SettingsView()
                             }
@@ -354,6 +355,7 @@ struct ContentView: View {
             VStack(spacing: 6) {
                 sidebarRow("Games", icon: "square.grid.2x2.fill", section: .library)
                 sidebarRow("Import", icon: "square.and.arrow.down.fill", section: .importing)
+                sidebarRow("Transfer Games", icon: "externaldrive.fill", section: .transfers)
                 sidebarRow("Controller", icon: "gamecontroller.fill", section: .controller)
                 sidebarRow("Settings", icon: "gearshape.fill", section: .settings)
             }
@@ -563,7 +565,7 @@ struct ContentView: View {
                                 }
                                 .id(game.id)
                                 .contextMenu {
-                                    if !game.allCompiledApps.isEmpty { Button("Play") { model.launch(game) } }
+                                    if !game.allCompiledApps.isEmpty { Button("Play") { model.launch(game) }.disabled(CompiledAppSelection.firstExisting(in: game.allCompiledApps) == nil) }
                                     Button("Game Details…") { local.showGame = game }
                                     Button("Open Save Folder") { model.openSaveFolder(for: game) }.disabled(game.titleID == nil)
                                     Button("Remove from Library", role: .destructive) { model.removeGame(game) }
@@ -605,8 +607,13 @@ struct ContentView: View {
             statusTitle = "Build failed"
             statusColor = .red
         case .readyToPlay:
-            statusTitle = "Ready to play"
-            statusColor = .green
+            if CompiledAppSelection.firstExisting(in: game.allCompiledApps) == nil {
+                statusTitle = "Game unavailable"
+                statusColor = .red
+            } else {
+                statusTitle = "Ready to play"
+                statusColor = .green
+            }
         case .readyToBuild:
             statusTitle = "Ready to build"
             statusColor = .secondary
@@ -617,7 +624,9 @@ struct ContentView: View {
 
         let appCount = game.allCompiledApps.count
         let detail = appCount > 0
-            ? "\(appCount) Mac app\(appCount == 1 ? "" : "s") in your library."
+            ? (CompiledAppSelection.firstExisting(in: game.allCompiledApps) == nil
+               ? "The game folder is unavailable. Reconnect its drive or import the game again."
+               : "\(appCount) Mac app\(appCount == 1 ? "" : "s") in your library.")
             : (game.hasBasePackage ? "Game files are ready to build for Mac." : "Add game files to start a build.")
 
         let bannerPath = game.bannerPath ?? game.displayCoverPath
@@ -646,6 +655,7 @@ struct ContentView: View {
                     if !game.allCompiledApps.isEmpty {
                         Button { model.launch(game) } label: { Label("Play", systemImage: "play.fill") }
                             .buttonStyle(.borderedProminent).controlSize(.large).tint(NXPalette.ember)
+                            .disabled(CompiledAppSelection.firstExisting(in: game.allCompiledApps) == nil)
                     } else if game.hasBasePackage {
                         Button { local.showGame = game } label: { Label("Build for Mac", systemImage: "hammer") }
                             .buttonStyle(.borderedProminent).controlSize(.large)
@@ -758,6 +768,9 @@ private struct GamePoster: View {
         case "failed": return ("BUILD FAILED", "exclamationmark.triangle.fill")
         case "cancelled": return ("CANCELLED", "xmark.circle.fill")
         default:
+            if !game.allCompiledApps.isEmpty && CompiledAppSelection.firstExisting(in: game.allCompiledApps) == nil {
+                return ("GAME UNAVAILABLE", "exclamationmark.triangle.fill")
+            }
             return game.allCompiledApps.isEmpty ? nil : ("READY TO PLAY", "play.fill")
         }
     }
@@ -766,6 +779,9 @@ private struct GamePoster: View {
         if game.lastBuildStatus == "building" { return game.lastBuildMessage ?? "Build in progress…" }
         if game.lastBuildStatus == "failed" { return "Build failed · Open Game Details for the log" }
         if game.lastBuildStatus == "cancelled" { return "Build cancelled · Ready to try again" }
+        if !game.allCompiledApps.isEmpty && CompiledAppSelection.firstExisting(in: game.allCompiledApps) == nil {
+            return "Game unavailable · Its folder or external drive could not be found"
+        }
         if !game.allCompiledApps.isEmpty { return "\(game.allCompiledApps.count) compiled Mac app\(game.allCompiledApps.count == 1 ? "" : "s") · Ready to play" }
         if game.hasBasePackage { return "Game files imported · Ready to build" }
         return "No game files imported"
@@ -1045,6 +1061,147 @@ struct ImportView: View {
         url.deletingPathExtension().lastPathComponent
             .replacingOccurrences(of: "\\s*\\[[^]]+\\]", with: "", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: " _-"))
+    }
+}
+
+private struct TransfersView: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var selectedGameIDs: Set<String> = []
+    @State private var exportFolder: URL?
+    @State private var importFolder: URL?
+    @State private var importApp: URL?
+    @State private var importSaveFolder: URL?
+    @State private var exportSaves = true
+    @State private var importSaves = true
+    @State private var isTransferring = false
+
+    private var selectedGames: [Game] { model.games.filter { selectedGameIDs.contains($0.id) } }
+
+    var body: some View {
+        Form {
+            Section {
+                NXPageHeader(title: "Transfer Games", detail: "Move games and their saves between folders or drives", symbol: "externaldrive")
+            }
+
+            Section("Send games to a folder") {
+                if model.games.isEmpty {
+                    ContentUnavailableView("No Games", systemImage: "gamecontroller", description: Text("Import games into NXManager first."))
+                } else {
+                    HStack {
+                        Text("Choose games")
+                        Spacer()
+                        Button("Select All") { selectedGameIDs = Set(model.games.map(\.id)) }
+                            .buttonStyle(.borderless)
+                        Button("Clear") { selectedGameIDs.removeAll() }
+                            .buttonStyle(.borderless)
+                    }
+                    ForEach(model.games) { game in
+                        Toggle(isOn: Binding(
+                            get: { selectedGameIDs.contains(game.id) },
+                            set: { chosen in
+                                if chosen { selectedGameIDs.insert(game.id) }
+                                else { selectedGameIDs.remove(game.id) }
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(game.name)
+                                Text(game.allCompiledApps.isEmpty ? "Game files only" : "\(game.allCompiledApps.count) compiled app(s)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Toggle("Include saves and game data", isOn: $exportSaves)
+                    Text("Each game gets its own folder with the game files, compiled Mac app, and (when selected) its NXNative save data. After transfer, NXManager launches the game using the save folder beside it.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button(exportFolder.map { "Destination: \($0.path)" } ?? "Choose Destination Folder…", systemImage: "folder") {
+                            chooseFolder(title: "Choose where to transfer the games") { exportFolder = $0 }
+                        }
+                        Spacer()
+                        Button("Transfer \(selectedGames.count) Game(s)", systemImage: "arrow.right.doc.on.clipboard") {
+                            guard let exportFolder else { return }
+                            isTransferring = true
+                            Task { @MainActor in
+                                await Task.yield()
+                                model.exportGames(selectedGames, to: exportFolder, includeSaves: exportSaves)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(selectedGames.isEmpty || exportFolder == nil)
+                    }
+                    if isTransferring {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Copying game files and save data…").font(.caption)
+                            ProgressView().progressViewStyle(.linear)
+                        }
+                    }
+                }
+            }
+
+            Section("Load games from a transfer folder") {
+                Text("Choose a folder containing NXManager game folders. The games will appear in your library and continue to launch from their transferred location.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Load saves with the games", isOn: $importSaves)
+                HStack {
+                    Button(importFolder.map { "Source: \($0.path)" } ?? "Choose Transfer Folder…", systemImage: "folder.badge.plus") {
+                        chooseFolder(title: "Choose a folder containing NXManager game transfers") { importFolder = $0 }
+                    }
+                    Spacer()
+                    Button("Load Games", systemImage: "square.and.arrow.down") {
+                        guard let importFolder else { return }
+                        model.importGames(from: importFolder, includeSaves: importSaves)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(importFolder == nil)
+                }
+            }
+
+            Section("Import a compiled game app") {
+                Text("Add an NXNative .app directly to your library. Choose its save folder separately if you want NXManager to launch it with those saves.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button(importApp.map { "App: \($0.lastPathComponent)" } ?? "Choose Game App…", systemImage: "app.badge.checkmark") {
+                        let panel = NSOpenPanel()
+                        panel.title = "Choose an NXNative game app"
+                        panel.allowedContentTypes = [.application]
+                        panel.allowsOtherFileTypes = false
+                        if panel.runModal() == .OK { importApp = panel.url }
+                    }
+                    Button(importSaveFolder.map { "Save: \($0.lastPathComponent)" } ?? "Choose Save Folder (Optional)…", systemImage: "folder") {
+                        chooseFolder(title: "Choose the game's save folder") { importSaveFolder = $0 }
+                    }
+                    Spacer()
+                    Button("Import App", systemImage: "square.and.arrow.down") {
+                        guard let importApp else { return }
+                        model.importCompiledApp(importApp, saveFolderURL: importSaveFolder)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(importApp == nil)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .padding(28)
+        .onAppear {
+            if selectedGameIDs.isEmpty { selectedGameIDs = Set(model.games.map(\.id)) }
+        }
+        .onChange(of: model.alertMessage) { _, message in
+            if message?.hasPrefix("Transferred ") == true || message?.hasPrefix("The games could not be transferred:") == true {
+                isTransferring = false
+            }
+        }
+    }
+
+    private func chooseFolder(title: String, onChoose: (URL) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.prompt = "Choose Folder"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url { onChoose(url) }
     }
 }
 
@@ -2146,11 +2303,12 @@ private struct GameLibraryTile: View {
                           hasBasePackage: game.hasBasePackage)
     }
     private var statusColor: Color {
+        if status == .readyToPlay && CompiledAppSelection.firstExisting(in: game.allCompiledApps) == nil { return Color.red }
         switch status {
-        case .failed: .red
-        case .readyToPlay: .green
-        case .notBuilt: .secondary
-        case .building, .readyToBuild: .orange
+        case .failed: return Color.red
+        case .readyToPlay: return Color.green
+        case .notBuilt: return Color.secondary
+        case .building, .readyToBuild: return Color.orange
         }
     }
     var body: some View {
@@ -2207,7 +2365,8 @@ private struct GameLibraryTile: View {
         switch status {
         case .building: "Building"
         case .failed: "Build failed"
-        case .readyToPlay: "Ready to play"
+        case .readyToPlay:
+            CompiledAppSelection.firstExisting(in: game.allCompiledApps) == nil ? "Game unavailable" : "Ready to play"
         case .readyToBuild: "Ready to build"
         case .notBuilt: "Not built yet"
         }
@@ -2319,7 +2478,10 @@ struct GameDetailView: View {
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
-                            Button("Play") { model.launch(app) }.buttonStyle(.borderedProminent)
+                            Button("Play") { model.launch(app) }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(!FileManager.default.fileExists(atPath: app.fileURL.path))
+                                .help(FileManager.default.fileExists(atPath: app.fileURL.path) ? "Launch this game" : "Game unavailable: its folder or external drive could not be found")
                                 
                             Button { NSWorkspace.shared.activateFileViewerSelecting([app.fileURL]) } label: {
                                 Image(systemName: "folder")

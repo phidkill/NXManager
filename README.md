@@ -51,6 +51,10 @@ NXManager stores its library and preferences under:
 
 Package files stay at their original paths; NXManager keeps links to them. NXNative's own saves, settings, screenshots, and logs remain in the locations documented by NXNative. Built apps are stored in the selected output folder and can be opened from Finder.
 
+## Transfer games
+
+The **Transfer Games** sidebar section copies selected package files and compiled Mac apps into a folder chosen in Finder. When enabled, it also copies the game's per-title NXNative data. The receiving NXManager can load one or more transfer folders, with or without their saves. Games loaded with saves keep their save data beside the transferred game; NXManager passes that folder to NXNative when it launches the app. If the transfer folder or external drive is unavailable, the game is marked unavailable and its Play button is disabled until the files return.
+
 ## Artwork and package identification
 
 In Game Details, **Choose Custom Library Poster** selects the image used as the sharp poster in the library and as the source image behind the game header. The header enlarges and blurs that image by default; for a custom poster, use **Blur custom cover in the game header** to turn the blur on or off. NXManager does not query an artwork API for library posters. **Choose Icon for Next Build** selects a separate icon embedded in the next built app, and **Rebuild from Source** clears a custom build icon and rebuilds with the source game's icon. For NUP packages only, NXManager can query TitleDB by Title ID for a fallback app icon if the package and built app do not provide one; this lookup does not change the library poster. If a NUP's Title ID is only learned during the first successful build, NXManager can retry the source-icon build with that app-icon fallback.

@@ -50,10 +50,11 @@ struct Game: Identifiable, Codable, Hashable {
     var lastBuildMessage: String?
     var lastBuildLog: [String]?
     var compiledApps: [CompiledApp]
+    var portableSavePath: String?
 
     init(id: String, titleID: String?, name: String, packages: [GamePackage], coverPath: String? = nil, blurCustomCover: Bool = true, apiCoverPath: String? = nil, buildIconPath: String? = nil, bannerPath: String? = nil,
          builtAppPath: String? = nil, managedBuildAppPath: String? = nil, lastBuildStatus: String? = nil, lastBuildMessage: String? = nil,
-         lastBuildLog: [String]? = nil, compiledApps: [CompiledApp] = []) {
+         lastBuildLog: [String]? = nil, compiledApps: [CompiledApp] = [], portableSavePath: String? = nil) {
         self.id = id
         self.titleID = titleID
         self.name = name
@@ -69,6 +70,7 @@ struct Game: Identifiable, Codable, Hashable {
         self.lastBuildMessage = lastBuildMessage
         self.lastBuildLog = lastBuildLog
         self.compiledApps = compiledApps
+        self.portableSavePath = portableSavePath
         if compiledApps.isEmpty, let builtAppPath {
             self.compiledApps = [CompiledApp(path: builtAppPath)]
         }
@@ -89,7 +91,7 @@ struct Game: Identifiable, Codable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, titleID, name, packages, coverPath, blurCustomCover, apiCoverPath, buildIconPath, bannerPath, builtAppPath, managedBuildAppPath, lastBuildStatus, lastBuildMessage, lastBuildLog, compiledApps
+        case id, titleID, name, packages, coverPath, blurCustomCover, apiCoverPath, buildIconPath, bannerPath, builtAppPath, managedBuildAppPath, lastBuildStatus, lastBuildMessage, lastBuildLog, compiledApps, portableSavePath
     }
 
     init(from decoder: Decoder) throws {
@@ -109,6 +111,7 @@ struct Game: Identifiable, Codable, Hashable {
         lastBuildMessage = try values.decodeIfPresent(String.self, forKey: .lastBuildMessage)
         lastBuildLog = try values.decodeIfPresent([String].self, forKey: .lastBuildLog)
         compiledApps = try values.decodeIfPresent([CompiledApp].self, forKey: .compiledApps) ?? []
+        portableSavePath = try values.decodeIfPresent(String.self, forKey: .portableSavePath)
         if compiledApps.isEmpty, let builtAppPath {
             compiledApps = [CompiledApp(path: builtAppPath)]
         }
@@ -124,4 +127,10 @@ enum AppSection: Hashable {
     case importing
     case controller
     case settings
+    case transfers
+}
+
+struct NXManagerTransfer: Codable {
+    var formatVersion = 1
+    var game: Game
 }
