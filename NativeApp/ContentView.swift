@@ -2547,13 +2547,14 @@ struct GameDetailView: View {
                 ViewThatFits(in: .horizontal) {
                     HStack {
                         saveFolderButton
+                        locateSaveFolderButton
                         Spacer(minLength: 8)
                         removeGameButton
                         deleteGameButton
                         Button("Done") { dismiss() }
                     }
                     VStack(alignment: .trailing, spacing: 8) {
-                        HStack { saveFolderButton; Spacer(); Button("Done") { dismiss() } }
+                        HStack { saveFolderButton; locateSaveFolderButton; Spacer(); Button("Done") { dismiss() } }
                         HStack { Spacer(); removeGameButton; deleteGameButton }
                     }
                 }
@@ -2613,6 +2614,26 @@ struct GameDetailView: View {
     private var saveFolderButton: some View {
         Button { model.openSaveFolder(for: current) } label: { Label("Open Save Folder", systemImage: "folder") }
             .disabled(current.titleID == nil)
+    }
+
+    private var locateSaveFolderButton: some View {
+        Button { locateSaveFolder() } label: { Label("Locate Save Folder…", systemImage: "folder.badge.questionmark") }
+            .disabled(current.titleID == nil || isBuildingCurrentGame)
+            .help("Select the NXNative game data folder, or its save subfolder, after moving it manually")
+    }
+
+    private func locateSaveFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Locate Save Data for \(current.name)"
+        panel.prompt = "Use This Folder"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            model.relinkSaveFolder(for: current.id, to: url)
+        }
     }
 
     private var removeGameButton: some View {

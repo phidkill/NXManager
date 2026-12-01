@@ -486,6 +486,21 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func relinkSaveFolder(for gameID: String, to selectedFolder: URL) {
+        guard let index = games.firstIndex(where: { $0.id == gameID }),
+              NXTitleID.normalize(games[index].titleID) != nil,
+              (try? selectedFolder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+            alertMessage = "Choose an existing folder for this game's NXNative data."
+            return
+        }
+        let root = selectedFolder.lastPathComponent.caseInsensitiveCompare("save") == .orderedSame
+            ? selectedFolder.deletingLastPathComponent()
+            : selectedFolder
+        games[index].portableSavePath = root.path
+        guard saveLibrary() else { return }
+        alertMessage = "Updated the save folder for \(games[index].name). NXManager will use \(root.path) when launching it."
+    }
+
     func exportGames(_ selectedGames: [Game], to destination: URL, includeSaves: Bool) {
         let access = destination.startAccessingSecurityScopedResource()
         defer { if access { destination.stopAccessingSecurityScopedResource() } }
