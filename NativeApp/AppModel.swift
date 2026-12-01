@@ -631,6 +631,13 @@ final class AppModel: ObservableObject {
                         portable.portableSavePath = nil
                     }
 
+                    if let titleID = NXTitleID.normalize(game.titleID) {
+                        let settings = Self.controllerSettings(titleID: titleID,
+                                                               saveRoot: game.portableSavePath.map { URL(fileURLWithPath: $0, isDirectory: true) })
+                        try Self.writeTransferLauncher(in: staging, titleID: titleID,
+                                                       includesSaves: includeSaves, settings: settings)
+                    }
+
                     let manifest = NXManagerTransfer(game: portable)
                     let encoder = JSONEncoder.pretty
                     try encoder.encode(manifest).write(to: staging.appendingPathComponent("nxmanager-transfer.json"), options: .atomic)
@@ -805,6 +812,87 @@ final class AppModel: ObservableObject {
         let safeName = game.name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         let suffix = NXTitleID.normalize(game.titleID)?.lowercased() ?? game.id
         return "\(safeName)-\(suffix)"
+    }
+
+    nonisolated private static func controllerSettings(titleID: String, saveRoot: URL?, transferRoot: URL? = nil) -> [String: String] {
+        var values: [String: String] = [:]
+        if let saveRoot {
+            values.merge(NXNativeHIDConfiguration.read(saveRoot.appendingPathComponent("env.txt"))) { _, newer in newer }
+        }
+        if let transferRoot {
+            values.merge(NXNativeHIDConfiguration.read(transferRoot.appendingPathComponent("Controller.env"))) { _, newer in newer }
+        }
+        if let systemEnv = try? NXNativeHIDConfiguration.envFile(titleID: titleID) {
+            values.merge(NXNativeHIDConfiguration.read(systemEnv)) { _, newer in newer }
+        }
+        var normalizedMap: String?
+        if let rawMap = values["DM_HID_MAP"] {
+            normalizedMap = try? NXNativeHIDConfiguration.serializedMap(NXNativeHIDConfiguration.parseMap(rawMap))
+        }
+        if let normalizedMap { values["DM_HID_MAP"] = normalizedMap }
+        else { values.removeValue(forKey: "DM_HID_MAP") }
+        if values["DM_HID_MAP"] == nil {
+            let profile = ControllerProfileStore.load(from: ControllerProfileStore.fileURL())
+                .filter { $0.gameTitleID.caseInsensitiveCompare(titleID) == .orderedSame }
+                .max { $0.createdAt < $1.createdAt }
+            if let profile, let map = try? NXNativeHIDConfiguration.serializedMap(profile.buttonUsages) {
+                values["DM_HID_MAP"] = map
+            }
+        }
+        if let log = values["DM_HID_LOG"], log != "0" && log != "1" { values.removeValue(forKey: "DM_HID_LOG") }
+        return values.filter { ["DM_HID_MAP", "DM_HID_LOG"].contains($0.key) }
+    }
+
+    nonisolated private static func writeTransferLauncher(in root: URL, titleID: String, includesSaves: Bool,
+                                                            settings: [String: String]) throws {
+        let envURL = root.appendingPathComponent("Controller.env")
+        let lines = ["DM_HID_MAP", "DM_HID_LOG"].compactMap { key in settings[key].map { "\(key)=\($0)" } }
+        if !lines.isEmpty { try (lines.joined(separator: "\n") + "\n").write(to: envURL, atomically: true, encoding: .utf8) }
+        let saveSetup = includesSaves ? """
+        SAVE_ROOT="$SCRIPT_DIR/SaveData/\(titleID)"
+        if [ -d "$SAVE_ROOT" ]; then
+          export DM_ROOT="$SAVE_ROOT"
+          export DM_SAVE="$SAVE_ROOT/save"
+          export DM_TEMP="$SAVE_ROOT/temp"
+          export DM_PSO_USER="$SAVE_ROOT/pso_user.tsv"
+          export DMTitleID="\(titleID)"
+        fi
+        """ : ""
+        let script = """
+        #!/bin/bash
+        set -e
+        SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+        APP_PATH=""
+        for candidate in "$SCRIPT_DIR"/Apps/*.app; do
+          if [ -d "$candidate" ]; then APP_PATH="$candidate"; break; fi
+        done
+        if [ -z "$APP_PATH" ]; then echo "No game app found under $SCRIPT_DIR/Apps"; exit 1; fi
+        \(saveSetup)
+        CONFIG_FILE="$SCRIPT_DIR/Controller.env"
+        if [ -f "$CONFIG_FILE" ]; then
+          while IFS='=' read -r key value; do
+            case "$key" in
+              DM_HID_MAP) case "$value" in *[!A-Za-z0-9_,=-]*) continue ;; esac; export DM_HID_MAP="$value" ;;
+              DM_HID_LOG) case "$value" in 0|1) export DM_HID_LOG="$value" ;; esac ;;
+            esac
+          done < "$CONFIG_FILE"
+        fi
+        exec "$APP_PATH/Contents/MacOS/nxnative"
+        """
+        let launcherURL = root.appendingPathComponent("Launch Game.command")
+        try (script + "\n").write(to: launcherURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcherURL.path)
+    }
+
+    nonisolated private static func transferRoot(containing appURL: URL) -> URL? {
+        var folder = appURL.deletingLastPathComponent()
+        while folder.pathComponents.count > 1 {
+            if FileManager.default.fileExists(atPath: folder.appendingPathComponent("nxmanager-transfer.json").path) {
+                return folder
+            }
+            folder = folder.deletingLastPathComponent()
+        }
+        return nil
     }
 
     private static func transferURL(_ relativePath: String, inside folder: URL) throws -> URL {
@@ -1375,8 +1463,7 @@ final class AppModel: ObservableObject {
             alertMessage = "The built game app no longer exists at \(app.fileURL.path). Rebuild the game or add its compiled app again."
             return
         }
-        guard let game = games.first(where: { $0.allCompiledApps.contains(where: { $0.id == app.id || $0.path == app.path }) }),
-              let portableSavePath = game.portableSavePath else {
+        guard let game = games.first(where: { $0.allCompiledApps.contains(where: { $0.id == app.id || $0.path == app.path }) }) else {
             guard NSWorkspace.shared.open(app.fileURL) else {
                 alertMessage = "macOS could not open \(app.fileURL.lastPathComponent). Check that it is a valid NXNative app."
                 return
@@ -1384,20 +1471,41 @@ final class AppModel: ObservableObject {
             return
         }
         guard let titleID = NXTitleID.normalize(game.titleID) else {
-            alertMessage = "This game has no valid Title ID for its transferred save folder."
+            alertMessage = "This game has no valid Title ID for its controller settings and save folder."
+            return
+        }
+        guard let portableSavePath = game.portableSavePath else {
+            if let transferRoot = Self.transferRoot(containing: app.fileURL) {
+                let settings = Self.controllerSettings(titleID: titleID, saveRoot: nil, transferRoot: transferRoot)
+                try? Self.writeTransferLauncher(in: transferRoot, titleID: titleID, includesSaves: false, settings: settings)
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.environment = settings
+                NSWorkspace.shared.openApplication(at: app.fileURL, configuration: configuration) { [weak self] _, error in
+                    guard let error else { return }
+                    Task { @MainActor in self?.alertMessage = "macOS could not open \(app.fileURL.lastPathComponent): \(error.localizedDescription)" }
+                }
+            } else if !NSWorkspace.shared.open(app.fileURL) {
+                alertMessage = "macOS could not open \(app.fileURL.lastPathComponent). Check that it is a valid NXNative app."
+            }
             return
         }
         let saveRoot = URL(fileURLWithPath: portableSavePath, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: saveRoot, withIntermediateDirectories: true)
             let configuration = NSWorkspace.OpenConfiguration()
+            let transferRoot = Self.transferRoot(containing: app.fileURL)
+            let controllerSettings = Self.controllerSettings(titleID: titleID, saveRoot: saveRoot, transferRoot: transferRoot)
+            if let transferRoot {
+                try? Self.writeTransferLauncher(in: transferRoot, titleID: titleID, includesSaves: true,
+                                                settings: controllerSettings)
+            }
             configuration.environment = [
                 "DM_ROOT": saveRoot.path,
                 "DM_SAVE": saveRoot.appendingPathComponent("save", isDirectory: true).path,
                 "DM_TEMP": saveRoot.appendingPathComponent("temp", isDirectory: true).path,
                 "DM_PSO_USER": saveRoot.appendingPathComponent("pso_user.tsv").path,
                 "DMTitleID": titleID
-            ]
+            ].merging(controllerSettings) { _, controllerValue in controllerValue }
             NSWorkspace.shared.openApplication(at: app.fileURL, configuration: configuration) { [weak self] _, error in
                 guard let error else { return }
                 Task { @MainActor in self?.alertMessage = "macOS could not open \(app.fileURL.lastPathComponent): \(error.localizedDescription)" }

@@ -53,7 +53,7 @@ Package files stay at their original paths; NXManager keeps links to them. NXNat
 
 ## Transfer games
 
-The **Transfer Games** sidebar section copies selected package files and compiled Mac apps into a folder chosen in Finder. When enabled, it also copies the game's per-title NXNative data. The receiving NXManager can load one or more transfer folders, with or without their saves. Games loaded with saves keep their save data beside the transferred game; NXManager passes that folder to NXNative when it launches the app. If the transfer folder or external drive is unavailable, the game is marked unavailable and its Play button is disabled until the files return.
+The **Transfer Games** sidebar section copies selected package files and compiled Mac apps into a folder chosen in Finder. When enabled, it also copies the game's per-title NXNative data and controller button mapping. Each transfer includes **Launch Game.command**, which reads the adjacent `Controller.env`, sets the transferred save paths, and starts the NXNative executable without modifying the app bundle's signature. NXManager also passes the mapping in its launch environment. The receiving NXManager can load one or more transfer folders, with or without their saves. Games loaded with saves keep their save data beside the transferred game. If the transfer folder or external drive is unavailable, the game is marked unavailable and its Play button is disabled until the files return.
 
 ## Artwork and package identification
 
