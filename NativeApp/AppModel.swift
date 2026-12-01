@@ -35,7 +35,8 @@ final class AppModel: ObservableObject {
     @Published var transferProgress: Double?
     @Published var transferProgressMessage = ""
     @Published var transferBusy = false
-    @Published var pendingTransferCleanup: [URL] = []
+    @Published var pendingAppCleanup: [URL] = []
+    @Published var pendingSaveCleanup: [URL] = []
     private var artworkLookupCompletions: [String: [(Bool) -> Void]] = [:]
     private var sourceIconFallbackPending: Set<String> = []
     private var buildProducedGameIcon = false
@@ -508,7 +509,8 @@ final class AppModel: ObservableObject {
         transferBusy = true
         transferProgress = 0
         transferProgressMessage = "Preparing transfer…"
-        pendingTransferCleanup = []
+        pendingAppCleanup = []
+        pendingSaveCleanup = []
         let nxNativeRoot = nxNativeSupport
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -541,11 +543,11 @@ final class AppModel: ObservableObject {
                             .filter { FileManager.default.fileExists(atPath: $0.path)
                                 && !newPaths.contains($0.standardizedFileURL.path)
                                 && !referencedByOtherGames.contains($0.standardizedFileURL.path) }
-                        self.pendingTransferCleanup = (result.compactMap(\.oldSaveFolder) + oldApps)
-                            .reduce(into: [URL]()) { folders, item in
+                        self.pendingSaveCleanup = result.compactMap(\.oldSaveFolder)
+                        self.pendingAppCleanup = oldApps.reduce(into: [URL]()) { folders, item in
                                 if !folders.contains(where: { $0.standardizedFileURL == item.standardizedFileURL }) { folders.append(item) }
                             }
-                        if self.pendingTransferCleanup.isEmpty {
+                        if self.pendingAppCleanup.isEmpty && self.pendingSaveCleanup.isEmpty {
                             self.alertMessage = "Transferred \(selectedGames.count) game(s) to \(destination.path). NXManager now uses the transferred files."
                         }
                     } catch {
@@ -607,27 +609,27 @@ final class AppModel: ObservableObject {
                         portablePackage.path = relative
                         portable.packages.append(portablePackage)
                     }
-                    for app in game.allCompiledApps {
+                    let exportedAppBaseName = game.name.replacingOccurrences(of: "/", with: "-")
+                    for (appIndex, app) in game.allCompiledApps.enumerated() {
                         guard fileManager.fileExists(atPath: app.fileURL.path) else {
                             throw Self.transferError("The compiled game app is unavailable: \(app.fileURL.path)")
                         }
-                        let originalName = app.fileURL.lastPathComponent
-                        var relative = "Apps/\(originalName)"
+                        let requestedName = appIndex == 0 ? exportedAppBaseName : "\(exportedAppBaseName) (\(appIndex + 1))"
+                        var relative = "Apps/\(requestedName).app"
                         var copy = staging.appendingPathComponent(relative, isDirectory: true)
-                        var duplicateIndex = 2
+                        var duplicateIndex = appIndex + 2
                         while fileManager.fileExists(atPath: copy.path) {
-                            let stem = app.fileURL.deletingPathExtension().lastPathComponent
-                            relative = "Apps/\(stem) (\(duplicateIndex)).app"
+                            relative = "Apps/\(exportedAppBaseName) (\(duplicateIndex)).app"
                             copy = staging.appendingPathComponent(relative, isDirectory: true)
                             duplicateIndex += 1
                         }
                         try fileManager.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
                         try fileManager.copyItem(at: app.fileURL, to: copy)
-                        if let titleID = NXTitleID.normalize(game.titleID) {
-                            let settings = Self.controllerSettings(titleID: titleID,
-                                                                   saveRoot: game.portableSavePath.map { URL(fileURLWithPath: $0, isDirectory: true) })
-                            try Self.embedEnvironment(in: copy, settings: settings)
-                        }
+                        let settings = NXTitleID.normalize(game.titleID).map { titleID in
+                            Self.controllerSettings(titleID: titleID,
+                                                    saveRoot: game.portableSavePath.map { URL(fileURLWithPath: $0, isDirectory: true) })
+                        } ?? [:]
+                        try Self.prepareExportedApp(in: copy, displayName: game.name, settings: settings)
                         var portableApp = app
                         portableApp.path = relative
                         portable.compiledApps.append(portableApp)
@@ -658,7 +660,8 @@ final class AppModel: ObservableObject {
                         let settings = Self.controllerSettings(titleID: titleID,
                                                                saveRoot: game.portableSavePath.map { URL(fileURLWithPath: $0, isDirectory: true) })
                         try Self.writeTransferLauncher(in: staging, titleID: titleID,
-                                                       includesSaves: includeSaves, settings: settings)
+                                                       includesSaves: includeSaves, appName: game.name.replacingOccurrences(of: "/", with: "-"),
+                                                       settings: settings)
                     }
 
                     let manifest = NXManagerTransfer(game: portable)
@@ -786,15 +789,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func discardPreviousTransferFiles() {
+    func discardPreviousTransferFiles(deleteApps: Bool, deleteSaves: Bool) {
         let currentSavePaths = Set(games.compactMap { $0.portableSavePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path } })
         let currentAppPaths = Set(games.flatMap { $0.allCompiledApps.map { $0.fileURL.standardizedFileURL.path } })
-        let folders = pendingTransferCleanup.filter {
+        let folders = (deleteApps ? pendingAppCleanup : []) + (deleteSaves ? pendingSaveCleanup : [])
+        let safeFolders = folders.filter {
             !currentSavePaths.contains($0.standardizedFileURL.path) && !currentAppPaths.contains($0.standardizedFileURL.path)
         }
         var removed = 0
         var failures: [String] = []
-        for folder in folders where FileManager.default.fileExists(atPath: folder.path) {
+        for folder in safeFolders where FileManager.default.fileExists(atPath: folder.path) {
             do {
                 var trashedURL: NSURL?
                 try FileManager.default.trashItem(at: folder, resultingItemURL: &trashedURL)
@@ -803,14 +807,16 @@ final class AppModel: ObservableObject {
                 failures.append("\(folder.path): \(error.localizedDescription)")
             }
         }
-        pendingTransferCleanup = []
+        if deleteApps { pendingAppCleanup = [] }
+        if deleteSaves { pendingSaveCleanup = [] }
         alertMessage = failures.isEmpty
             ? "Moved \(removed) previous app/save item(s) to the Trash."
             : "Moved \(removed) item(s) to the Trash. Some could not be moved: \(failures.joined(separator: "; "))"
     }
 
     func keepPreviousTransferItems() {
-        pendingTransferCleanup = []
+        pendingAppCleanup = []
+        pendingSaveCleanup = []
     }
 
     private func refreshPackageLinks(for game: Game) throws {
@@ -874,6 +880,7 @@ final class AppModel: ObservableObject {
     }
 
     nonisolated private static func writeTransferLauncher(in root: URL, titleID: String, includesSaves: Bool,
+                                                            appName: String,
                                                             settings: [String: String]) throws {
         let envURL = root.appendingPathComponent("Controller.env")
         let lines = settings.keys.sorted().compactMap { key in settings[key].map { "\(key)=\($0)" } }
@@ -888,14 +895,19 @@ final class AppModel: ObservableObject {
           export DMTitleID="\(titleID)"
         fi
         """ : ""
+        let quotedAppName = "'" + appName.replacingOccurrences(of: "'", with: "'\\''") + "'"
         let script = """
         #!/bin/bash
         set -e
         SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
-        APP_PATH=""
-        for candidate in "$SCRIPT_DIR"/Apps/*.app; do
-          if [ -d "$candidate" ]; then APP_PATH="$candidate"; break; fi
-        done
+        APP_BASENAME=\(quotedAppName)
+        APP_PATH="$SCRIPT_DIR/Apps/$APP_BASENAME.app"
+        if [ ! -d "$APP_PATH" ]; then
+          APP_PATH=""
+          for candidate in "$SCRIPT_DIR"/Apps/*.app; do
+            if [ -d "$candidate" ]; then APP_PATH="$candidate"; break; fi
+          done
+        fi
         if [ -z "$APP_PATH" ]; then echo "No game app found under $SCRIPT_DIR/Apps"; exit 1; fi
         \(saveSetup)
         CONFIG_FILE="$SCRIPT_DIR/Controller.env"
@@ -914,27 +926,43 @@ final class AppModel: ObservableObject {
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcherURL.path)
     }
 
-    nonisolated private static func embedEnvironment(in appURL: URL, settings: [String: String]) throws {
-        guard !settings.isEmpty else { return }
+    nonisolated private static func prepareExportedApp(in appURL: URL, displayName: String,
+                                                       settings: [String: String]) throws {
+        var requiresSignature = false
+        let infoURL = appURL.appendingPathComponent("Contents/Info.plist")
+        if let data = try? Data(contentsOf: infoURL),
+           let plistObject = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+           var info = plistObject as? [String: Any] {
+            if info["CFBundleName"] as? String != displayName || info["CFBundleDisplayName"] as? String != displayName {
+                info["CFBundleName"] = displayName
+                info["CFBundleDisplayName"] = displayName
+                let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                try plist.write(to: infoURL, options: .atomic)
+                requiresSignature = true
+            }
+        }
         let envURL = appURL.appendingPathComponent("Contents/Resources/dm/env.txt")
         let current = NXNativeHIDConfiguration.read(envURL)
-        if settings.allSatisfy({ current[$0.key] == $0.value }) { return }
-        try FileManager.default.createDirectory(at: envURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let oldLines = (try? String(contentsOf: envURL, encoding: .utf8))?.components(separatedBy: .newlines) ?? []
-        var output: [String] = []
-        var written = Set<String>()
-        for line in oldLines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let key = trimmed.hasPrefix("#") ? nil : trimmed.split(separator: "=", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespaces)
-            guard let key, let value = settings[key] else { output.append(line); continue }
-            guard written.insert(key).inserted else { continue }
-            output.append("\(key)=\(value)")
+        if !settings.isEmpty && !settings.allSatisfy({ current[$0.key] == $0.value }) {
+            try FileManager.default.createDirectory(at: envURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let oldLines = (try? String(contentsOf: envURL, encoding: .utf8))?.components(separatedBy: .newlines) ?? []
+            var output: [String] = []
+            var written = Set<String>()
+            for line in oldLines {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                let key = trimmed.hasPrefix("#") ? nil : trimmed.split(separator: "=", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespaces)
+                guard let key, let value = settings[key] else { output.append(line); continue }
+                guard written.insert(key).inserted else { continue }
+                output.append("\(key)=\(value)")
+            }
+            for key in settings.keys.sorted() where !written.contains(key) {
+                if let value = settings[key] { output.append("\(key)=\(value)") }
+            }
+            let text = output.joined(separator: "\n").trimmingCharacters(in: .newlines)
+            try (text.isEmpty ? "" : text + "\n").write(to: envURL, atomically: true, encoding: .utf8)
+            requiresSignature = true
         }
-        for key in settings.keys.sorted() where !written.contains(key) {
-            if let value = settings[key] { output.append("\(key)=\(value)") }
-        }
-        let text = output.joined(separator: "\n").trimmingCharacters(in: .newlines)
-        try (text.isEmpty ? "" : text + "\n").write(to: envURL, atomically: true, encoding: .utf8)
+        guard requiresSignature else { return }
 
         let signer = Process()
         signer.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
@@ -1543,8 +1571,9 @@ final class AppModel: ObservableObject {
         guard let portableSavePath = game.portableSavePath else {
             if let transferRoot = Self.transferRoot(containing: app.fileURL) {
                 let settings = Self.controllerSettings(titleID: titleID, saveRoot: nil, transferRoot: transferRoot)
-                try? Self.writeTransferLauncher(in: transferRoot, titleID: titleID, includesSaves: false, settings: settings)
-                try? Self.embedEnvironment(in: app.fileURL, settings: settings)
+                try? Self.writeTransferLauncher(in: transferRoot, titleID: titleID, includesSaves: false,
+                                                appName: game.name.replacingOccurrences(of: "/", with: "-"), settings: settings)
+                try? Self.prepareExportedApp(in: app.fileURL, displayName: game.name, settings: settings)
                 let configuration = NSWorkspace.OpenConfiguration()
                 configuration.environment = settings
                 NSWorkspace.shared.openApplication(at: app.fileURL, configuration: configuration) { [weak self] _, error in
@@ -1564,9 +1593,10 @@ final class AppModel: ObservableObject {
             let controllerSettings = Self.controllerSettings(titleID: titleID, saveRoot: saveRoot, transferRoot: transferRoot)
             if let transferRoot {
                 try? Self.writeTransferLauncher(in: transferRoot, titleID: titleID, includesSaves: true,
+                                                appName: game.name.replacingOccurrences(of: "/", with: "-"),
                                                 settings: controllerSettings)
             }
-            try? Self.embedEnvironment(in: app.fileURL, settings: controllerSettings)
+            try? Self.prepareExportedApp(in: app.fileURL, displayName: game.name, settings: controllerSettings)
             configuration.environment = [
                 "DM_ROOT": saveRoot.path,
                 "DM_SAVE": saveRoot.appendingPathComponent("save", isDirectory: true).path,

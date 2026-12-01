@@ -1182,18 +1182,30 @@ private struct TransfersView: View {
         .onAppear {
             if selectedGameIDs.isEmpty { selectedGameIDs = Set(model.games.map(\.id)) }
         }
-        .confirmationDialog("Remove the old apps and save folders?", isPresented: Binding(
-            get: { !model.pendingTransferCleanup.isEmpty },
+        .confirmationDialog("Remove the original apps and save folders?", isPresented: Binding(
+            get: { !model.pendingAppCleanup.isEmpty || !model.pendingSaveCleanup.isEmpty },
             set: { _ in }
         ), titleVisibility: .visible) {
-            Button("Move Old Apps and Saves to Trash", role: .destructive) {
-                model.discardPreviousTransferFiles()
+            if !model.pendingAppCleanup.isEmpty && !model.pendingSaveCleanup.isEmpty {
+                Button("Move Old Apps and Saves to Trash", role: .destructive) {
+                    model.discardPreviousTransferFiles(deleteApps: true, deleteSaves: true)
+                }
             }
-            Button("Keep Old Apps and Saves", role: .cancel) {
+            if !model.pendingAppCleanup.isEmpty {
+                Button("Move Old Apps to Trash", role: .destructive) {
+                    model.discardPreviousTransferFiles(deleteApps: true, deleteSaves: false)
+                }
+            }
+            if !model.pendingSaveCleanup.isEmpty {
+                Button("Move Old Saves to Trash", role: .destructive) {
+                    model.discardPreviousTransferFiles(deleteApps: false, deleteSaves: true)
+                }
+            }
+            Button("Keep Originals", role: .cancel) {
                 model.keepPreviousTransferItems()
             }
         } message: {
-            Text("The transfer succeeded. NXManager now uses the copied apps and saves. Move the original items to the Trash?\n\(model.pendingTransferCleanup.map { $0.path }.joined(separator: "\n"))")
+            Text("The transfer succeeded. NXManager now uses the copied locations.\n\nOriginal apps:\n\(model.pendingAppCleanup.map { $0.path }.joined(separator: "\n"))\n\nOriginal saves:\n\(model.pendingSaveCleanup.map { $0.path }.joined(separator: "\n"))")
         }
     }
 
