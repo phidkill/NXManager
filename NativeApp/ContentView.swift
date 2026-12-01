@@ -1182,18 +1182,18 @@ private struct TransfersView: View {
         .onAppear {
             if selectedGameIDs.isEmpty { selectedGameIDs = Set(model.games.map(\.id)) }
         }
-        .confirmationDialog("Remove the old save folders?", isPresented: Binding(
-            get: { !model.pendingSaveCleanup.isEmpty },
-            set: { if !$0 { model.keepPreviousSaveFolders() } }
+        .confirmationDialog("Remove the old apps and save folders?", isPresented: Binding(
+            get: { !model.pendingTransferCleanup.isEmpty },
+            set: { _ in }
         ), titleVisibility: .visible) {
-            Button("Move Old Save Folders to Trash", role: .destructive) {
-                model.discardPreviousSaveFolders()
+            Button("Move Old Apps and Saves to Trash", role: .destructive) {
+                model.discardPreviousTransferFiles()
             }
-            Button("Keep Old Save Folders", role: .cancel) {
-                model.keepPreviousSaveFolders()
+            Button("Keep Old Apps and Saves", role: .cancel) {
+                model.keepPreviousTransferItems()
             }
         } message: {
-            Text("The transfer succeeded. NXManager now uses the copied saves. Move the previous save data to the Trash?\n\(model.pendingSaveCleanup.map { $0.path }.joined(separator: "\n"))")
+            Text("The transfer succeeded. NXManager now uses the copied apps and saves. Move the original items to the Trash?\n\(model.pendingTransferCleanup.map { $0.path }.joined(separator: "\n"))")
         }
     }
 
