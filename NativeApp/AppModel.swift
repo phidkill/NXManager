@@ -1021,9 +1021,25 @@ final class AppModel: ObservableObject {
         }
         guard requiresSignature else { return }
 
+        // Filesystems such as exFAT represent macOS metadata as AppleDouble
+        // sidecars. When one is created beside Contents, codesign sees it as
+        // an unsealed app-root item (errSecCSUnsealedAppRoot).
+        let bundleRootMetadata = try FileManager.default.contentsOfDirectory(at: appURL,
+                                                                              includingPropertiesForKeys: nil)
+            .filter { item in
+                let name = item.lastPathComponent
+                return name.hasPrefix("._") || [".DS_Store", ".localized", "Icon\r"].contains(name)
+            }
+        for item in bundleRootMetadata {
+            try FileManager.default.removeItem(at: item)
+        }
+
         let signer = Process()
         signer.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        signer.arguments = ["--force", "--deep", "--sign", "-", appURL.path]
+        // Only the outer app bundle changed (Info.plist and dm/env.txt). Keep
+        // signatures on embedded code intact; --deep can try to sign unrelated
+        // files in third-party app bundles and fail with errSecCSUnsealedAppRoot.
+        signer.arguments = ["--force", "--sign", "-", appURL.path]
         let outputPipe = Pipe()
         signer.standardOutput = outputPipe
         signer.standardError = outputPipe
