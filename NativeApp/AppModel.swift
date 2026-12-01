@@ -597,8 +597,14 @@ final class AppModel: ObservableObject {
                     portable.packages = []
                     portable.compiledApps = []
                     var appRelativePaths: [String: String] = [:]
+                    let availableApps = game.allCompiledApps.filter { fileManager.fileExists(atPath: $0.fileURL.path) }
+                    let hasAvailableCompiledApp = !availableApps.isEmpty
+                    guard hasAvailableCompiledApp || game.packages.contains(where: { fileManager.fileExists(atPath: $0.path) }) else {
+                        throw Self.transferError("No game app or source package is available for \(game.name).")
+                    }
                     for (index, package) in game.packages.enumerated() {
                         guard fileManager.fileExists(atPath: package.path) else {
+                            if hasAvailableCompiledApp { continue }
                             throw Self.transferError("The game file is unavailable: \(package.path)")
                         }
                         let relative = "Packages/\(index + 1)-\(package.fileURL.lastPathComponent)"
@@ -610,10 +616,7 @@ final class AppModel: ObservableObject {
                         portable.packages.append(portablePackage)
                     }
                     let exportedAppBaseName = game.name.replacingOccurrences(of: "/", with: "-")
-                    for (appIndex, app) in game.allCompiledApps.enumerated() {
-                        guard fileManager.fileExists(atPath: app.fileURL.path) else {
-                            throw Self.transferError("The compiled game app is unavailable: \(app.fileURL.path)")
-                        }
+                    for (appIndex, app) in availableApps.enumerated() {
                         let requestedName = appIndex == 0 ? exportedAppBaseName : "\(exportedAppBaseName) (\(appIndex + 1))"
                         var relative = "Apps/\(requestedName).app"
                         var copy = staging.appendingPathComponent(relative, isDirectory: true)
@@ -820,15 +823,19 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshPackageLinks(for game: Game) throws {
-        guard !game.packages.isEmpty else { return }
         let fileManager = FileManager.default
         let linkFolder = support.appendingPathComponent("Data/PackageLinks/\(game.id)", isDirectory: true)
+        guard fileManager.fileExists(atPath: linkFolder.path) || !game.packages.isEmpty else { return }
         try fileManager.createDirectory(at: linkFolder, withIntermediateDirectories: true)
         let existing = try fileManager.contentsOfDirectory(at: linkFolder, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles])
         for item in existing {
             let isLink = (try? item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
             guard isLink else { throw Self.transferError("NXManager found an unexpected file in its package-link folder: \(item.path)") }
             try fileManager.removeItem(at: item)
+        }
+        if game.packages.isEmpty {
+            try fileManager.removeItem(at: linkFolder)
+            return
         }
         for package in game.packages {
             let target = URL(fileURLWithPath: package.path)
