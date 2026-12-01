@@ -53,7 +53,39 @@ Package files stay at their original paths; NXManager keeps links to them. NXNat
 
 ## Transfer games
 
-The **Transfer Games** sidebar section copies selected package files and compiled Mac apps into a folder chosen in Finder. The exported app's filename and displayed name follow the game name in the NXManager library; additional app versions get a number only when needed. When enabled, the transfer also copies the game's per-title NXNative data and environment settings. Those settings are written into the app's `Contents/Resources/dm/env.txt` and the copied app is ad-hoc signed again, so it applies them when opened directly. Each transfer also includes **Launch Game.command**, which reads `Controller.env`, sets the transferred save paths, and starts the NXNative executable. NXManager updates the library and package links to the new paths after a successful transfer. It then offers separate Trash choices for the original app and save folders. The receiving NXManager can load one or more transfer folders, with or without their saves. If the transfer folder or external drive is unavailable, the game is marked unavailable and its Play button is disabled until the files return.
+The **Transfer Games** sidebar section copies games to a folder chosen in Finder. A transfer folder is named after the library game and its title ID:
+
+```text
+<Destination>/<Game>-<title ID>/
+├── Apps/<Game>.app
+├── Packages/                 # only source packages that still exist
+├── SaveData/<title ID>/      # only when saves are included
+├── Controller.env
+├── Launch Game.app
+└── nxmanager-transfer.json
+```
+
+### Apps and packages
+
+NXManager copies every compiled app whose current path exists. The first exported app is named after the game title shown in the library, including its Finder display name; additional compiled versions get a suffix such as ` (2)`. NXManager updates the copied app's `Info.plist` name and ad-hoc signs it again after embedding its runtime settings. The app bundle is copied as a complete bundle, so its original build folder is not needed to launch it.
+
+Available game packages are copied into `Packages/`. If a source package such as an NUP is missing but a compiled app is available, NXManager still exports the app and omits the missing package. The library then uses the copied app and forgets the unavailable package path. If neither an app nor a source package is available, export stops with an error.
+
+### Saves and controller settings
+
+When **Include saves and game data** is enabled, NXManager copies NXNative's per-title data into `SaveData/<title ID>/`. This contains the `save/`, `temp/`, `pso_user.tsv`, and any per-title `env.txt` present at the source. NXManager launches the transferred app with `DM_ROOT`, `DM_SAVE`, `DM_TEMP`, and `DM_PSO_USER` pointing into this copied folder.
+
+`Controller.env` is a transfer-local set of `KEY=VALUE` environment settings. NXManager builds it from the game's transferred `env.txt`, the local per-title NXNative `env.txt`, and, when there is no button map in those files, the latest saved NXManager raw-HID profile. It includes valid `DM_*` settings and omits save-path variables, which the launcher sets for the destination. The same settings are also written to `Apps/<Game>.app/Contents/Resources/dm/env.txt`, then the app is ad-hoc signed again. This lets NXNative read the settings when the copied app is opened directly.
+
+Each transfer includes **Launch Game.app**, a small background launcher that runs without opening Terminal. It reads `Controller.env`, points NXNative at the adjacent `SaveData/<title ID>/` when saves were included, and starts the app's NXNative executable. Use this launcher when you want the game to use the save folder inside the transfer. Opening the `.app` directly reads its embedded environment settings, but NXNative uses its normal per-title save location unless the game is started through NXManager or **Launch Game.app**.
+
+### Library paths, cleanup, and import
+
+After a successful transfer, NXManager updates the library's app, package, build, and save paths to the copies, refreshes package links, and saves the library. It no longer references the previous paths unless another game still uses them. **Game Details → Locate…** can reconnect an app that you later move manually; **Locate Save Folder…** reconnects moved save data.
+
+NXManager then offers separate choices to move the original app(s), original save folder(s), or both to the Trash. Keeping an original does not make NXManager launch from it again; the library already points to the transfer. If no saves are included, the game continues using NXNative's normal per-title save location.
+
+To receive a transfer, choose its parent folder under **Load games from a transfer folder** and choose whether to load its saves. NXManager reads `nxmanager-transfer.json`, resolves files relative to the transfer folder, and stores those paths in the receiving library. If the transfer folder or its drive is unavailable later, the game is marked unavailable until its app is reconnected or the drive returns.
 
 ## Artwork and package identification
 

@@ -891,7 +891,11 @@ final class AppModel: ObservableObject {
                                                             settings: [String: String]) throws {
         let envURL = root.appendingPathComponent("Controller.env")
         let lines = settings.keys.sorted().compactMap { key in settings[key].map { "\(key)=\($0)" } }
-        if !lines.isEmpty { try (lines.joined(separator: "\n") + "\n").write(to: envURL, atomically: true, encoding: .utf8) }
+        if lines.isEmpty {
+            try? FileManager.default.removeItem(at: envURL)
+        } else {
+            try (lines.joined(separator: "\n") + "\n").write(to: envURL, atomically: true, encoding: .utf8)
+        }
         let saveSetup = includesSaves ? """
         SAVE_ROOT="$SCRIPT_DIR/SaveData/\(titleID)"
         if [ -d "$SAVE_ROOT" ]; then
@@ -906,7 +910,7 @@ final class AppModel: ObservableObject {
         let script = """
         #!/bin/bash
         set -e
-        SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+        SCRIPT_DIR="$(cd -- "$(dirname -- "$0")/../../.." && pwd)"
         APP_BASENAME=\(quotedAppName)
         APP_PATH="$SCRIPT_DIR/Apps/$APP_BASENAME.app"
         if [ ! -d "$APP_PATH" ]; then
@@ -926,11 +930,57 @@ final class AppModel: ObservableObject {
             esac
           done < "$CONFIG_FILE"
         fi
-        exec "$APP_PATH/Contents/MacOS/nxnative"
+        exec "$APP_PATH/Contents/MacOS/nxnative" >/dev/null 2>&1
         """
-        let launcherURL = root.appendingPathComponent("Launch Game.command")
-        try (script + "\n").write(to: launcherURL, atomically: true, encoding: .utf8)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcherURL.path)
+        let finalApp = root.appendingPathComponent("Launch Game.app", isDirectory: true)
+        let temporaryApp = root.appendingPathComponent(".Launch Game-\(UUID().uuidString).app", isDirectory: true)
+        let sourceURL = root.appendingPathComponent(".Launch Game-\(UUID().uuidString).applescript")
+        let appleScript = """
+        on run
+          set launcherScript to POSIX path of (path to me) & "Contents/Resources/launch.sh"
+          do shell script quoted form of launcherScript
+        end run
+        """
+        do {
+            try (appleScript + "\n").write(to: sourceURL, atomically: true, encoding: .utf8)
+            let compiler = Process()
+            compiler.executableURL = URL(fileURLWithPath: "/usr/bin/osacompile")
+            compiler.arguments = ["-o", temporaryApp.path, sourceURL.path]
+            let outputPipe = Pipe()
+            compiler.standardOutput = outputPipe
+            compiler.standardError = outputPipe
+            try compiler.run()
+            compiler.waitUntilExit()
+            guard compiler.terminationStatus == 0 else {
+                let message = String(decoding: outputPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                throw transferError("The background game launcher could not be created: \(message.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+            let resources = temporaryApp.appendingPathComponent("Contents/Resources", isDirectory: true)
+            try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+            let scriptURL = resources.appendingPathComponent("launch.sh")
+            try (script + "\n").write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+            let infoURL = temporaryApp.appendingPathComponent("Contents/Info.plist")
+            let infoData = try Data(contentsOf: infoURL)
+            guard var info = try PropertyListSerialization.propertyList(from: infoData, options: [], format: nil) as? [String: Any] else {
+                throw transferError("The background game launcher has an invalid Info.plist.")
+            }
+            info["LSUIElement"] = true
+            info["CFBundleName"] = "Launch Game"
+            info["CFBundleDisplayName"] = "Launch Game"
+            let updatedInfo = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            try updatedInfo.write(to: infoURL, options: .atomic)
+
+            if FileManager.default.fileExists(atPath: finalApp.path) { try FileManager.default.removeItem(at: finalApp) }
+            try FileManager.default.moveItem(at: temporaryApp, to: finalApp)
+            try? FileManager.default.removeItem(at: root.appendingPathComponent("Launch Game.command"))
+        } catch {
+            try? FileManager.default.removeItem(at: temporaryApp)
+            try? FileManager.default.removeItem(at: sourceURL)
+            throw error
+        }
+        try? FileManager.default.removeItem(at: sourceURL)
     }
 
     nonisolated private static func prepareExportedApp(in appURL: URL, displayName: String,
