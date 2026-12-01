@@ -34,6 +34,8 @@ final class AppModel: ObservableObject {
     @Published var artworkLoadingGameIDs: Set<String> = []
     @Published var transferProgress: Double?
     @Published var transferProgressMessage = ""
+    @Published var transferBusy = false
+    @Published var pendingSaveCleanup: [URL] = []
     private var artworkLookupCompletions: [String: [(Bool) -> Void]] = [:]
     private var sourceIconFallbackPending: Set<String> = []
     private var buildProducedGameIcon = false
@@ -502,14 +504,75 @@ final class AppModel: ObservableObject {
     }
 
     func exportGames(_ selectedGames: [Game], to destination: URL, includeSaves: Bool) {
+        guard !transferBusy else { return }
+        transferBusy = true
+        transferProgress = 0
+        transferProgressMessage = "Preparing transfer…"
+        pendingSaveCleanup = []
+        let nxNativeRoot = nxNativeSupport
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let result = try Self.prepareTransfers(selectedGames, to: destination, includeSaves: includeSaves,
+                                                       nxNativeSupport: nxNativeRoot) { fraction, message in
+                    Task { @MainActor [weak self] in
+                        self?.transferProgress = fraction
+                        self?.transferProgressMessage = message
+                    }
+                }
+                await MainActor.run {
+                    guard let self else { return }
+                    do {
+                        for item in result {
+                            if let index = self.games.firstIndex(where: { $0.id == item.game.id }) {
+                                self.games[index] = item.game
+                                try self.refreshPackageLinks(for: item.game)
+                            }
+                        }
+                        guard self.saveLibrary() else {
+                            self.transferBusy = false
+                            self.transferProgress = nil
+                            self.transferProgressMessage = ""
+                            return
+                        }
+                        self.pendingSaveCleanup = result.compactMap(\.oldSaveFolder)
+                        if self.pendingSaveCleanup.isEmpty {
+                            self.alertMessage = "Transferred \(selectedGames.count) game(s) to \(destination.path). NXManager now uses the transferred files."
+                        }
+                    } catch {
+                        self.alertMessage = "The games were transferred, but NXManager could not update its library: \(error.localizedDescription)"
+                    }
+                    self.transferBusy = false
+                    self.transferProgress = nil
+                    self.transferProgressMessage = ""
+                }
+            } catch {
+                await MainActor.run {
+                    self?.alertMessage = "The games could not be transferred: \(error.localizedDescription)"
+                    self?.transferBusy = false
+                    self?.transferProgress = nil
+                    self?.transferProgressMessage = ""
+                }
+            }
+        }
+    }
+
+    private struct PreparedTransfer {
+        var game: Game
+        var oldSaveFolder: URL?
+    }
+
+    nonisolated private static func prepareTransfers(_ selectedGames: [Game], to destination: URL, includeSaves: Bool,
+                                          nxNativeSupport: URL,
+                                          progress: @escaping @Sendable (Double, String) -> Void) throws -> [PreparedTransfer] {
         let access = destination.startAccessingSecurityScopedResource()
         defer { if access { destination.stopAccessingSecurityScopedResource() } }
         let fileManager = FileManager.default
-        var updates: [String: Game] = [:]
+        var updates: [PreparedTransfer] = []
         var createdFolders: [URL] = []
         do {
             try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
-            for game in selectedGames {
+            for (gameIndex, game) in selectedGames.enumerated() {
+                progress(Double(gameIndex) / Double(max(selectedGames.count, 1)), "Transferring \(game.name)…")
                 let folderName = Self.transferFolderName(for: game)
                 let finalFolder = destination.appendingPathComponent(folderName, isDirectory: true)
                 guard !fileManager.fileExists(atPath: finalFolder.path) else {
@@ -550,6 +613,7 @@ final class AppModel: ObservableObject {
                     portable.builtAppPath = game.builtAppPath.flatMap { appRelativePaths[$0] }
                     portable.managedBuildAppPath = game.managedBuildAppPath.flatMap { appRelativePaths[$0] }
 
+                    var oldSaveFolder: URL?
                     if includeSaves, let titleID = NXTitleID.normalize(game.titleID) {
                         let savedFolder = staging.appendingPathComponent("SaveData/\(titleID)", isDirectory: true)
                         try fileManager.createDirectory(at: savedFolder, withIntermediateDirectories: true)
@@ -559,7 +623,8 @@ final class AppModel: ObservableObject {
                             throw Self.transferError("The transferred save folder is unavailable: \(source.path)")
                         }
                         if fileManager.fileExists(atPath: source.path) {
-                            try copyDirectoryContents(from: source, to: savedFolder)
+                            try Self.copyDirectoryContents(from: source, to: savedFolder)
+                            oldSaveFolder = source
                         }
                         portable.portableSavePath = "SaveData/\(titleID)"
                     } else {
@@ -588,23 +653,17 @@ final class AppModel: ObservableObject {
                     if let relativeSaves = portable.portableSavePath {
                         updated.portableSavePath = finalFolder.appendingPathComponent(relativeSaves, isDirectory: true).path
                     }
-                    updates[game.id] = updated
+                    updates.append(PreparedTransfer(game: updated, oldSaveFolder: oldSaveFolder))
                 } catch {
                     try? fileManager.removeItem(at: staging)
                     throw error
                 }
             }
-            for index in games.indices {
-                if let updated = updates[games[index].id] { games[index] = updated }
-            }
-            for game in selectedGames {
-                if let updated = updates[game.id] { try refreshPackageLinks(for: updated) }
-            }
-            guard saveLibrary() else { return }
-            alertMessage = "Transferred \(selectedGames.count) game(s) to \(destination.path). NXManager now uses the transferred files."
+            progress(1, "Transfer complete")
+            return updates
         } catch {
             for folder in createdFolders { try? fileManager.removeItem(at: folder) }
-            alertMessage = "The games could not be transferred: \(error.localizedDescription)"
+            throw error
         }
     }
 
@@ -676,10 +735,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func copyDirectoryContents(from source: URL, to destination: URL) throws {
+    nonisolated private static func copyDirectoryContents(from source: URL, to destination: URL) throws {
         let fileManager = FileManager.default
         guard let enumerator = fileManager.enumerator(at: source, includingPropertiesForKeys: [.isDirectoryKey]) else {
-            throw Self.transferError("The save folder could not be read: \(source.path)")
+            throw transferError("The save folder could not be read: \(source.path)")
         }
         for case let item as URL in enumerator {
             if item.lastPathComponent.hasSuffix(".work") || item.lastPathComponent.hasSuffix(".new") {
@@ -695,6 +754,30 @@ final class AppModel: ObservableObject {
                 try fileManager.copyItem(at: item, to: target)
             }
         }
+    }
+
+    func discardPreviousSaveFolders() {
+        let currentSavePaths = Set(games.compactMap { $0.portableSavePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path } })
+        let folders = pendingSaveCleanup.filter { !currentSavePaths.contains($0.standardizedFileURL.path) }
+        var removed = 0
+        var failures: [String] = []
+        for folder in folders where FileManager.default.fileExists(atPath: folder.path) {
+            do {
+                var trashedURL: NSURL?
+                try FileManager.default.trashItem(at: folder, resultingItemURL: &trashedURL)
+                removed += 1
+            } catch {
+                failures.append("\(folder.path): \(error.localizedDescription)")
+            }
+        }
+        pendingSaveCleanup = []
+        alertMessage = failures.isEmpty
+            ? "Moved \(removed) previous save folder(s) to the Trash."
+            : "Moved \(removed) folder(s) to the Trash. Some could not be moved: \(failures.joined(separator: "; "))"
+    }
+
+    func keepPreviousSaveFolders() {
+        pendingSaveCleanup = []
     }
 
     private func refreshPackageLinks(for game: Game) throws {
@@ -718,7 +801,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private static func transferFolderName(for game: Game) -> String {
+    nonisolated private static func transferFolderName(for game: Game) -> String {
         let safeName = game.name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         let suffix = NXTitleID.normalize(game.titleID)?.lowercased() ?? game.id
         return "\(safeName)-\(suffix)"
@@ -735,7 +818,7 @@ final class AppModel: ObservableObject {
         return url
     }
 
-    private static func transferError(_ message: String) -> NSError {
+    nonisolated private static func transferError(_ message: String) -> NSError {
         NSError(domain: "NXManager.Transfer", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 

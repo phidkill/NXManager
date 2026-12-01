@@ -1073,7 +1073,6 @@ private struct TransfersView: View {
     @State private var importSaveFolder: URL?
     @State private var exportSaves = true
     @State private var importSaves = true
-    @State private var isTransferring = false
 
     private var selectedGames: [Game] { model.games.filter { selectedGameIDs.contains($0.id) } }
 
@@ -1120,18 +1119,14 @@ private struct TransfersView: View {
                         Spacer()
                         Button("Transfer \(selectedGames.count) Game(s)", systemImage: "arrow.right.doc.on.clipboard") {
                             guard let exportFolder else { return }
-                            isTransferring = true
-                            Task { @MainActor in
-                                await Task.yield()
-                                model.exportGames(selectedGames, to: exportFolder, includeSaves: exportSaves)
-                            }
+                            model.exportGames(selectedGames, to: exportFolder, includeSaves: exportSaves)
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(selectedGames.isEmpty || exportFolder == nil)
+                        .disabled(selectedGames.isEmpty || exportFolder == nil || model.transferBusy)
                     }
-                    if isTransferring {
+                    if model.transferBusy {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Copying game files and save data…").font(.caption)
+                            Text(model.transferProgressMessage).font(.caption)
                             ProgressView().progressViewStyle(.linear)
                         }
                     }
@@ -1187,10 +1182,18 @@ private struct TransfersView: View {
         .onAppear {
             if selectedGameIDs.isEmpty { selectedGameIDs = Set(model.games.map(\.id)) }
         }
-        .onChange(of: model.alertMessage) { _, message in
-            if message?.hasPrefix("Transferred ") == true || message?.hasPrefix("The games could not be transferred:") == true {
-                isTransferring = false
+        .confirmationDialog("Remove the old save folders?", isPresented: Binding(
+            get: { !model.pendingSaveCleanup.isEmpty },
+            set: { if !$0 { model.keepPreviousSaveFolders() } }
+        ), titleVisibility: .visible) {
+            Button("Move Old Save Folders to Trash", role: .destructive) {
+                model.discardPreviousSaveFolders()
             }
+            Button("Keep Old Save Folders", role: .cancel) {
+                model.keepPreviousSaveFolders()
+            }
+        } message: {
+            Text("The transfer succeeded. NXManager now uses the copied saves. Move the previous save data to the Trash?\n\(model.pendingSaveCleanup.map { $0.path }.joined(separator: "\n"))")
         }
     }
 
