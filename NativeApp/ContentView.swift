@@ -136,10 +136,11 @@ struct ContentView: View {
     @FocusState private var librarySearchFocused: Bool
 
     private var filteredGames: [Game] {
-        guard !local.search.isEmpty else { return model.games }
+        let query = local.search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return model.games }
         return model.games.filter {
-            $0.name.localizedCaseInsensitiveContains(local.search)
-                || ($0.titleID?.localizedCaseInsensitiveContains(local.search) ?? false)
+            $0.name.localizedCaseInsensitiveContains(query)
+                || ($0.titleID?.localizedCaseInsensitiveContains(query) ?? false)
         }
     }
 
@@ -284,9 +285,6 @@ struct ContentView: View {
                 setConsoleMode(false)
             }
             console.setActive(true)
-        }
-        .onChange(of: filteredGames.map(\.id)) { _, ids in
-            local.carouselIndex = min(local.carouselIndex, max(ids.count - 1, 0))
         }
     }
 
@@ -579,6 +577,14 @@ struct ContentView: View {
                     .scrollIndicators(.hidden)
                     .onChange(of: selected.id) { _, id in
                         withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
+                    }
+                    .onChange(of: filteredGames.map(\.id)) { _, ids in
+                        local.carouselIndex = min(local.carouselIndex, max(ids.count - 1, 0))
+                        if let targetID = selectedLibraryGame?.id ?? ids.first {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(targetID, anchor: .center)
+                            }
+                        }
                     }
                 }
                 Spacer(minLength: 0)
