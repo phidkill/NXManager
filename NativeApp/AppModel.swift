@@ -628,11 +628,7 @@ final class AppModel: ObservableObject {
                         }
                         try fileManager.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
                         try fileManager.copyItem(at: app.fileURL, to: copy)
-                        let settings = NXTitleID.normalize(game.titleID).map { titleID in
-                            Self.controllerSettings(titleID: titleID,
-                                                    saveRoot: game.portableSavePath.map { URL(fileURLWithPath: $0, isDirectory: true) })
-                        } ?? [:]
-                        try Self.prepareExportedApp(in: copy, displayName: game.name, settings: settings)
+                        try Self.prepareTransferredApp(in: copy)
                         var portableApp = app
                         portableApp.path = relative
                         portable.compiledApps.append(portableApp)
@@ -983,6 +979,31 @@ final class AppModel: ObservableObject {
         try? FileManager.default.removeItem(at: sourceURL)
     }
 
+    nonisolated private static func prepareTransferredApp(in appURL: URL) throws {
+        // Keep the copied app's existing signature intact. Export settings are
+        // supplied by the adjacent Controller.env through Launch Game.app.
+        try removeAppleDoubleMetadata(in: appURL)
+    }
+
+    nonisolated private static func removeAppleDoubleMetadata(in appURL: URL) throws {
+        let fileManager = FileManager.default
+        let bundleRootMetadata = try fileManager.contentsOfDirectory(at: appURL, includingPropertiesForKeys: nil)
+            .filter { item in
+                let name = item.lastPathComponent
+                return name.hasPrefix("._") || [".DS_Store", ".localized", "Icon\r"].contains(name)
+            }
+        for item in bundleRootMetadata { try fileManager.removeItem(at: item) }
+
+        let enumerator = fileManager.enumerator(at: appURL, includingPropertiesForKeys: nil, options: [])
+        var sidecars: [URL] = []
+        while let item = enumerator?.nextObject() as? URL {
+            if item.lastPathComponent.hasPrefix("._") { sidecars.append(item) }
+        }
+        for item in sidecars.sorted(by: { $0.path.count > $1.path.count }) {
+            if fileManager.fileExists(atPath: item.path) { try fileManager.removeItem(at: item) }
+        }
+    }
+
     nonisolated private static func prepareExportedApp(in appURL: URL, displayName: String,
                                                        settings: [String: String]) throws {
         var requiresSignature = false
@@ -1022,29 +1043,9 @@ final class AppModel: ObservableObject {
         guard requiresSignature else { return }
 
         // Filesystems such as exFAT represent macOS metadata as AppleDouble
-        // sidecars (for example, `._Contents/_CodeSignature` becomes
-        // `Contents/.__CodeSignature`). codesign treats these as unsigned code.
-        let bundleRootMetadata = try FileManager.default.contentsOfDirectory(at: appURL,
-                                                                              includingPropertiesForKeys: nil)
-            .filter { item in
-                let name = item.lastPathComponent
-                return name.hasPrefix("._") || [".DS_Store", ".localized", "Icon\r"].contains(name)
-            }
-        for item in bundleRootMetadata {
-            try FileManager.default.removeItem(at: item)
-        }
-        let bundleEnumerator = FileManager.default.enumerator(at: appURL,
-                                                               includingPropertiesForKeys: nil,
-                                                               options: [])
-        var appleDoubleSidecars: [URL] = []
-        while let item = bundleEnumerator?.nextObject() as? URL {
-            if item.lastPathComponent.hasPrefix("._") { appleDoubleSidecars.append(item) }
-        }
-        for item in appleDoubleSidecars.sorted(by: { $0.path.count > $1.path.count }) {
-            if FileManager.default.fileExists(atPath: item.path) {
-                try FileManager.default.removeItem(at: item)
-            }
-        }
+        // sidecars (for example, `Contents/.__CodeSignature`). Remove these
+        // before signing, while retaining signatures on embedded code.
+        try removeAppleDoubleMetadata(in: appURL)
 
         let signer = Process()
         signer.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")

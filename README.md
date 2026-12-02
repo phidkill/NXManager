@@ -67,7 +67,7 @@ The **Transfer Games** sidebar section copies games to a folder chosen in Finder
 
 ### Apps and packages
 
-NXManager copies every compiled app whose current path exists. The first exported app is named after the game title shown in the library, including its Finder display name; additional compiled versions get a suffix such as ` (2)`. NXManager updates the copied app's `Info.plist` name and ad-hoc signs it again after embedding its runtime settings. The app bundle is copied as a complete bundle, so its original build folder is not needed to launch it.
+NXManager copies every compiled app whose current path exists. The first exported app is named after the game title shown in the library; additional compiled versions get a suffix such as ` (2)`. The app bundle keeps its original signature and does not need its original build folder to launch. Runtime settings are supplied by the adjacent launcher, so the exported app does not need to be modified or re-signed on the destination drive.
 
 Available game packages are copied into `Packages/`. If a source package such as an NUP is missing but a compiled app is available, NXManager still exports the app and omits the missing package. The library then uses the copied app and forgets the unavailable package path. If neither an app nor a source package is available, export stops with an error.
 
@@ -75,9 +75,9 @@ Available game packages are copied into `Packages/`. If a source package such as
 
 When **Include saves and game data** is enabled, NXManager copies NXNative's per-title data into `SaveData/<title ID>/`. This contains the `save/`, `temp/`, `pso_user.tsv`, and any per-title `env.txt` present at the source. NXManager launches the transferred app with `DM_ROOT`, `DM_SAVE`, `DM_TEMP`, and `DM_PSO_USER` pointing into this copied folder.
 
-`Controller.env` is a transfer-local set of `KEY=VALUE` environment settings. NXManager builds it from the game's transferred `env.txt`, the local per-title NXNative `env.txt`, and, when there is no button map in those files, the latest saved NXManager raw-HID profile. It includes valid `DM_*` settings and omits save-path variables, which the launcher sets for the destination. The same settings are also written to `Apps/<Game>.app/Contents/Resources/dm/env.txt`, then the app is ad-hoc signed again. This lets NXNative read the settings when the copied app is opened directly.
+`Controller.env` is a transfer-local set of `KEY=VALUE` environment settings. NXManager builds it from the game's transferred `env.txt`, the local per-title NXNative `env.txt`, and, when there is no button map in those files, the latest saved NXManager raw-HID profile. It includes valid `DM_*` settings and omits save-path variables, which the launcher sets for the destination. NXManager leaves the copied app bundle untouched so its original signature remains valid, including on external drives.
 
-Each transfer includes **Launch Game.app**, a small background launcher that runs without opening Terminal. It reads `Controller.env`, points NXNative at the adjacent `SaveData/<title ID>/` when saves were included, and starts the app's NXNative executable. Use this launcher when you want the game to use the save folder inside the transfer. Opening the `.app` directly reads its embedded environment settings, but NXNative uses its normal per-title save location unless the game is started through NXManager or **Launch Game.app**.
+Each transfer includes **Launch Game.app**, a small background launcher that runs without opening Terminal. It reads `Controller.env`, points NXNative at the adjacent `SaveData/<title ID>/` when saves were included, and starts the app's NXNative executable. Use this launcher to apply the transferred controller settings and use the save folder inside the transfer. Opening the game `.app` directly uses its original embedded settings and NXNative's normal per-title save location.
 
 ### Library paths, cleanup, and import
 
