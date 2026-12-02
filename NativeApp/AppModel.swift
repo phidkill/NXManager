@@ -930,53 +930,44 @@ final class AppModel: ObservableObject {
         """
         let finalApp = root.appendingPathComponent("Launch Game.app", isDirectory: true)
         let temporaryApp = root.appendingPathComponent(".Launch Game-\(UUID().uuidString).app", isDirectory: true)
-        let sourceURL = root.appendingPathComponent(".Launch Game-\(UUID().uuidString).applescript")
-        let appleScript = """
-        on run
-          set launcherScript to POSIX path of (path to me) & "Contents/Resources/launch.sh"
-          do shell script quoted form of launcherScript
-        end run
-        """
         do {
-            try (appleScript + "\n").write(to: sourceURL, atomically: true, encoding: .utf8)
-            let compiler = Process()
-            compiler.executableURL = URL(fileURLWithPath: "/usr/bin/osacompile")
-            compiler.arguments = ["-o", temporaryApp.path, sourceURL.path]
-            let outputPipe = Pipe()
-            compiler.standardOutput = outputPipe
-            compiler.standardError = outputPipe
-            try compiler.run()
-            compiler.waitUntilExit()
-            guard compiler.terminationStatus == 0 else {
-                let message = String(decoding: outputPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                throw transferError("The background game launcher could not be created: \(message.trimmingCharacters(in: .whitespacesAndNewlines))")
-            }
+            let contents = temporaryApp.appendingPathComponent("Contents", isDirectory: true)
+            let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
             let resources = temporaryApp.appendingPathComponent("Contents/Resources", isDirectory: true)
+            try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
             let scriptURL = resources.appendingPathComponent("launch.sh")
             try (script + "\n").write(to: scriptURL, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
 
-            let infoURL = temporaryApp.appendingPathComponent("Contents/Info.plist")
-            let infoData = try Data(contentsOf: infoURL)
-            guard var info = try PropertyListSerialization.propertyList(from: infoData, options: [], format: nil) as? [String: Any] else {
-                throw transferError("The background game launcher has an invalid Info.plist.")
-            }
-            info["LSUIElement"] = true
-            info["CFBundleName"] = "Launch Game"
-            info["CFBundleDisplayName"] = "Launch Game"
-            let updatedInfo = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
-            try updatedInfo.write(to: infoURL, options: .atomic)
+            let appExecutable = macOS.appendingPathComponent("Launch Game")
+            let appScript = """
+            #!/bin/bash
+            SCRIPT_DIR="$(cd -- "$(dirname -- "$0")/../Resources" && pwd)"
+            exec "$SCRIPT_DIR/launch.sh" >/dev/null 2>&1
+            """
+            try (appScript + "\n").write(to: appExecutable, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: appExecutable.path)
+
+            let info: [String: Any] = [
+                "CFBundleExecutable": "Launch Game",
+                "CFBundleIdentifier": "app.nxmanager.transfer-launcher.\(titleID.lowercased())",
+                "CFBundleName": "Launch Game",
+                "CFBundleDisplayName": "Launch Game",
+                "CFBundlePackageType": "APPL",
+                "LSUIElement": true
+            ]
+            let infoURL = contents.appendingPathComponent("Info.plist")
+            let infoData = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            try infoData.write(to: infoURL, options: .atomic)
 
             if FileManager.default.fileExists(atPath: finalApp.path) { try FileManager.default.removeItem(at: finalApp) }
             try FileManager.default.moveItem(at: temporaryApp, to: finalApp)
             try? FileManager.default.removeItem(at: root.appendingPathComponent("Launch Game.command"))
         } catch {
             try? FileManager.default.removeItem(at: temporaryApp)
-            try? FileManager.default.removeItem(at: sourceURL)
-            throw error
+            throw transferError("The background game launcher could not be created: \(error.localizedDescription)")
         }
-        try? FileManager.default.removeItem(at: sourceURL)
     }
 
     nonisolated private static func prepareTransferredApp(in appURL: URL) throws {
