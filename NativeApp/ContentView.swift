@@ -128,12 +128,17 @@ private extension View {
 
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var local = ContentViewModel()
     @StateObject private var console = ConsoleInputState()
     @StateObject private var controllerNavigation = ControllerNavigationState()
     @AppStorage("sidebarVisible") private var sidebarVisible = true
     @AppStorage("didCompleteSetup") private var didCompleteSetup = false
     @FocusState private var librarySearchFocused: Bool
+
+    private var canHandleControllerInput: Bool {
+        local.consoleMode && scenePhase == .active && NSApp.isActive
+    }
 
     private var filteredGames: [Game] {
         let query = local.search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -253,18 +258,29 @@ struct ContentView: View {
             }
         }
         .onChange(of: local.consoleMode) { _, enabled in
-            controllerNavigation.enabled = enabled
-            if enabled, let game = selectedLibraryGame {
+            let canHandleInput = enabled && scenePhase == .active && NSApp.isActive
+            console.setActive(canHandleInput)
+            controllerNavigation.enabled = canHandleInput
+            if canHandleInput, let game = selectedLibraryGame {
                 controllerNavigation.focus("games.card.\(game.id)")
                 synchronizeFocusedGame()
             }
         }
+        .onChange(of: scenePhase) { _, _ in
+            updateControllerInputAvailability()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            updateControllerInputAvailability()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            updateControllerInputAvailability()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in console.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in console.refresh() }
         .onAppear {
-            controllerNavigation.enabled = local.consoleMode
+            controllerNavigation.enabled = canHandleControllerInput
             console.onMove = { direction in
-                guard local.consoleMode else { return }
+                guard canHandleControllerInput else { return }
                 let previousGameID = model.selectedGameID
                 controllerNavigation.move(direction)
                 synchronizeFocusedGame()
@@ -273,7 +289,7 @@ struct ContentView: View {
                 }
             }
             console.onAccept = {
-                guard local.consoleMode else { return }
+                guard canHandleControllerInput else { return }
                 if let game = selectedConsolePlayableGame {
                     model.launch(game)
                 } else {
@@ -281,11 +297,17 @@ struct ContentView: View {
                 }
             }
             console.onBack = {
-                guard local.consoleMode else { return }
+                guard canHandleControllerInput else { return }
                 setConsoleMode(false)
             }
-            console.setActive(true)
+            console.setActive(canHandleControllerInput)
         }
+    }
+
+    @MainActor private func updateControllerInputAvailability() {
+        let canHandleInput = canHandleControllerInput
+        console.setActive(canHandleInput)
+        controllerNavigation.enabled = canHandleInput
     }
 
     private var selectedLibraryGame: Game? {
@@ -1957,6 +1979,7 @@ struct ControllerView: View {
     private var lastMenuAction: (action: ControllerNavigationInput.ButtonAction, uptime: TimeInterval)?
 
     func setActive(_ active: Bool) {
+        guard self.active != active else { return }
         self.active = active
         discoveryTimer?.invalidate()
         discoveryTimer = nil
@@ -2034,6 +2057,7 @@ struct ControllerView: View {
     }
 
     private func emitMove(_ direction: Int) {
+        guard active, NSApp.isActive else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if lastNavigationMove?.direction == direction,
            now - (lastNavigationMove?.uptime ?? 0) < 0.18 { return }
@@ -2042,6 +2066,7 @@ struct ControllerView: View {
     }
 
     private func emitMenuAction(_ action: ControllerNavigationInput.ButtonAction) {
+        guard active, NSApp.isActive else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if lastMenuAction?.action == action,
            now - (lastMenuAction?.uptime ?? 0) < 0.25 { return }
