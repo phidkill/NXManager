@@ -1022,8 +1022,8 @@ final class AppModel: ObservableObject {
         guard requiresSignature else { return }
 
         // Filesystems such as exFAT represent macOS metadata as AppleDouble
-        // sidecars. When one is created beside Contents, codesign sees it as
-        // an unsealed app-root item (errSecCSUnsealedAppRoot).
+        // sidecars (for example, `._Contents/_CodeSignature` becomes
+        // `Contents/.__CodeSignature`). codesign treats these as unsigned code.
         let bundleRootMetadata = try FileManager.default.contentsOfDirectory(at: appURL,
                                                                               includingPropertiesForKeys: nil)
             .filter { item in
@@ -1032,6 +1032,18 @@ final class AppModel: ObservableObject {
             }
         for item in bundleRootMetadata {
             try FileManager.default.removeItem(at: item)
+        }
+        let bundleEnumerator = FileManager.default.enumerator(at: appURL,
+                                                               includingPropertiesForKeys: nil,
+                                                               options: [])
+        var appleDoubleSidecars: [URL] = []
+        while let item = bundleEnumerator?.nextObject() as? URL {
+            if item.lastPathComponent.hasPrefix("._") { appleDoubleSidecars.append(item) }
+        }
+        for item in appleDoubleSidecars.sorted(by: { $0.path.count > $1.path.count }) {
+            if FileManager.default.fileExists(atPath: item.path) {
+                try FileManager.default.removeItem(at: item)
+            }
         }
 
         let signer = Process()
