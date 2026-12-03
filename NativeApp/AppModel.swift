@@ -40,6 +40,7 @@ final class AppModel: ObservableObject {
     private var artworkLookupCompletions: [String: [(Bool) -> Void]] = [:]
     private var sourceIconFallbackPending: Set<String> = []
     private var buildProducedGameIcon = false
+    private var launchingGameBundleIdentifiers: Set<String> = []
 
     private let defaults = UserDefaults.standard
     private let support = FileManager.default.homeDirectoryForCurrentUser
@@ -934,7 +935,7 @@ final class AppModel: ObservableObject {
           done < "$CONFIG_FILE"
         fi
         printf 'Requesting LaunchServices to open %s\\n' "$APP_PATH" >> "$LOG_FILE"
-        nohup /usr/bin/open -n -a "$APP_PATH" >> "$LOG_FILE" 2>&1 </dev/null &
+        nohup /usr/bin/open -a "$APP_PATH" >> "$LOG_FILE" 2>&1 </dev/null &
         OPEN_PID=$!
         printf 'LaunchServices request started in background (PID %s). macOS may still be verifying the app.\\n' "$OPEN_PID" >> "$LOG_FILE"
         /usr/bin/osascript -e 'display notification "The game is starting. See Launch Game.log if it fails." with title "NXManager"' >/dev/null 2>&1 || true
@@ -1646,16 +1647,17 @@ final class AppModel: ObservableObject {
             return
         }
         guard let game = games.first(where: { $0.allCompiledApps.contains(where: { $0.id == app.id || $0.path == app.path }) }) else {
-            guard NSWorkspace.shared.open(app.fileURL) else {
-                alertMessage = "macOS could not open \(app.fileURL.lastPathComponent). Check that it is a valid NXNative app."
-                return
-            }
+            let configuration = NSWorkspace.OpenConfiguration()
+            openGameApp(at: app.fileURL, configuration: configuration, gameName: app.name)
             return
         }
         guard let titleID = NXTitleID.normalize(game.titleID) else {
             alertMessage = "This game has no valid Title ID for its controller settings and save folder."
             return
         }
+        let bundleIdentifier = Bundle(url: app.fileURL)?.bundleIdentifier
+            ?? "org.nxnative.\(titleID.lowercased())"
+        guard beginGameLaunch(bundleIdentifier: bundleIdentifier, gameName: game.name) else { return }
         guard let portableSavePath = game.portableSavePath else {
             if let transferRoot = Self.transferRoot(containing: app.fileURL) {
                 let settings = Self.controllerSettings(titleID: titleID, saveRoot: nil, transferRoot: transferRoot)
@@ -1664,12 +1666,12 @@ final class AppModel: ObservableObject {
                 try? Self.prepareExportedApp(in: app.fileURL, displayName: game.name, settings: settings)
                 let configuration = NSWorkspace.OpenConfiguration()
                 configuration.environment = settings
-                NSWorkspace.shared.openApplication(at: app.fileURL, configuration: configuration) { [weak self] _, error in
-                    guard let error else { return }
-                    Task { @MainActor in self?.alertMessage = "macOS could not open \(app.fileURL.lastPathComponent): \(error.localizedDescription)" }
-                }
-            } else if !NSWorkspace.shared.open(app.fileURL) {
-                alertMessage = "macOS could not open \(app.fileURL.lastPathComponent). Check that it is a valid NXNative app."
+                openGameApp(at: app.fileURL, configuration: configuration, gameName: game.name,
+                            reservedBundleIdentifier: bundleIdentifier)
+            } else {
+                let configuration = NSWorkspace.OpenConfiguration()
+                openGameApp(at: app.fileURL, configuration: configuration, gameName: game.name,
+                            reservedBundleIdentifier: bundleIdentifier)
             }
             return
         }
@@ -1692,12 +1694,44 @@ final class AppModel: ObservableObject {
                 "DM_PSO_USER": saveRoot.appendingPathComponent("pso_user.tsv").path,
                 "DMTitleID": titleID
             ].merging(controllerSettings) { _, controllerValue in controllerValue }
-            NSWorkspace.shared.openApplication(at: app.fileURL, configuration: configuration) { [weak self] _, error in
-                guard let error else { return }
-                Task { @MainActor in self?.alertMessage = "macOS could not open \(app.fileURL.lastPathComponent): \(error.localizedDescription)" }
-            }
+            openGameApp(at: app.fileURL, configuration: configuration, gameName: game.name,
+                        reservedBundleIdentifier: bundleIdentifier)
         } catch {
+            launchingGameBundleIdentifiers.remove(bundleIdentifier)
             alertMessage = "The transferred save folder could not be opened: \(error.localizedDescription)"
+        }
+    }
+
+    private func beginGameLaunch(bundleIdentifier: String, gameName: String) -> Bool {
+        if NSWorkspace.shared.runningApplications.contains(where: {
+            $0.bundleIdentifier == bundleIdentifier && !$0.isTerminated
+        }) {
+            alertMessage = "\(gameName) is already running. Quit the game before launching it again."
+            return false
+        }
+        guard launchingGameBundleIdentifiers.insert(bundleIdentifier).inserted else {
+            alertMessage = "\(gameName) is already starting. Wait for it to open before trying again."
+            return false
+        }
+        return true
+    }
+
+    private func openGameApp(at url: URL, configuration: NSWorkspace.OpenConfiguration, gameName: String,
+                             reservedBundleIdentifier: String? = nil) {
+        let bundleIdentifier = reservedBundleIdentifier ?? Bundle(url: url)?.bundleIdentifier
+        if let bundleIdentifier,
+           !launchingGameBundleIdentifiers.contains(bundleIdentifier),
+           !beginGameLaunch(bundleIdentifier: bundleIdentifier, gameName: gameName) {
+            return
+        }
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] _, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let bundleIdentifier { self.launchingGameBundleIdentifiers.remove(bundleIdentifier) }
+                if let error {
+                    self.alertMessage = "macOS could not open \(url.lastPathComponent): \(error.localizedDescription)"
+                }
+            }
         }
     }
 
