@@ -480,11 +480,15 @@ final class AppModel: ObservableObject {
             alertMessage = "This game has no valid Title ID, so NXNative's save folder cannot be located."
             return
         }
-        let folder = game.portableSavePath.map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent("save", isDirectory: true) }
-            ?? nxNativeSupport.appendingPathComponent("\(titleID.uppercased())/save", isDirectory: true)
         do {
+            let root = try effectiveSaveRoot(for: game, titleID: titleID.uppercased())
+            let folder = root.appendingPathComponent("save", isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             NSWorkspace.shared.open(folder)
+            if let configured = game.portableSavePath,
+               URL(fileURLWithPath: configured, isDirectory: true).standardizedFileURL.path != root.standardizedFileURL.path {
+                alertMessage = "This game's configured save folder is on a volume that cannot make APFS save transactions. NXNative is using the writable local folder at \(root.path). The existing external save folders were left untouched."
+            }
         } catch {
             alertMessage = "The save folder could not be opened: \(error.localizedDescription)"
         }
@@ -492,17 +496,120 @@ final class AppModel: ObservableObject {
 
     func relinkSaveFolder(for gameID: String, to selectedFolder: URL) {
         guard let index = games.firstIndex(where: { $0.id == gameID }),
-              NXTitleID.normalize(games[index].titleID) != nil,
+              let titleID = NXTitleID.normalize(games[index].titleID),
               (try? selectedFolder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
             alertMessage = "Choose an existing folder for this game's NXNative data."
             return
         }
-        let root = selectedFolder.lastPathComponent.caseInsensitiveCompare("save") == .orderedSame
-            ? selectedFolder.deletingLastPathComponent()
-            : selectedFolder
+        let selectedRoot = Self.normalizedSaveRoot(selectedFolder, titleID: titleID)
+        let root: URL
+        do {
+            root = try Self.writableSaveRoot(selectedRoot, titleID: titleID, localSupport: nxNativeSupport)
+        } catch {
+            alertMessage = "The selected save folder could not be prepared: \(error.localizedDescription)"
+            return
+        }
         games[index].portableSavePath = root.path
         guard saveLibrary() else { return }
-        alertMessage = "Updated the save folder for \(games[index].name). NXManager will use \(root.path) when launching it."
+        if root.standardizedFileURL.path != selectedRoot.standardizedFileURL.path {
+            alertMessage = "The selected folder is on a volume that cannot make APFS save transactions. NXManager will use the writable local folder at \(root.path). The original external save folders were left untouched."
+        } else {
+            alertMessage = "Updated the save folder for \(games[index].name). NXManager will use \(root.path) when launching it."
+        }
+    }
+
+    private func effectiveSaveRoot(for game: Game, titleID: String) throws -> URL {
+        guard let configuredPath = game.portableSavePath else {
+            return nxNativeSupport.appendingPathComponent(titleID, isDirectory: true)
+        }
+        let configured = URL(fileURLWithPath: configuredPath, isDirectory: true)
+        let root = try Self.writableSaveRoot(Self.normalizedSaveRoot(configured, titleID: titleID),
+                                             titleID: titleID, localSupport: nxNativeSupport)
+        if let index = games.firstIndex(where: { $0.id == game.id }),
+           games[index].portableSavePath != root.path {
+            games[index].portableSavePath = root.path
+            _ = saveLibrary()
+        }
+        return root
+    }
+
+    nonisolated private static func normalizedSaveRoot(_ selected: URL, titleID: String) -> URL {
+        var root = selected.standardizedFileURL
+        if root.lastPathComponent.caseInsensitiveCompare("save") == .orderedSame {
+            root.deleteLastPathComponent()
+        }
+        if root.lastPathComponent.caseInsensitiveCompare("SaveData") == .orderedSame {
+            let perTitleRoot = root.appendingPathComponent(titleID, isDirectory: true)
+            if (try? perTitleRoot.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                root = perTitleRoot
+            }
+        }
+        return root
+    }
+
+    nonisolated private static func writableSaveRoot(_ selected: URL, titleID: String,
+                                                       localSupport: URL) throws -> URL {
+        guard (try? selected.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: selected.path])
+        }
+        let supportsCloning = try selected.resourceValues(forKeys: [.volumeSupportsFileCloningKey]).volumeSupportsFileCloning == true
+        guard !supportsCloning else { return selected.standardizedFileURL }
+
+        let localRoot = localSupport.appendingPathComponent(titleID, isDirectory: true)
+        try seedSaveDataIfNeeded(from: selected, to: localRoot)
+        return localRoot
+    }
+
+    nonisolated private static func seedSaveDataIfNeeded(from sourceRoot: URL, to destinationRoot: URL) throws {
+        let fileManager = FileManager.default
+        let sourceSave = sourceRoot.appendingPathComponent("save", isDirectory: true)
+        let destinationSave = destinationRoot.appendingPathComponent("save", isDirectory: true)
+        guard (try? sourceSave.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+              !containsSaveFiles(in: destinationSave) else { return }
+        try copyMissingDirectoryContents(from: sourceSave, to: destinationSave)
+
+        for name in ["env.txt", "pso_user.tsv"] {
+            let source = sourceRoot.appendingPathComponent(name)
+            let destination = destinationRoot.appendingPathComponent(name)
+            if fileManager.fileExists(atPath: source.path), !fileManager.fileExists(atPath: destination.path) {
+                try fileManager.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
+                try fileManager.copyItem(at: source, to: destination)
+            }
+        }
+    }
+
+    nonisolated private static func containsSaveFiles(in directory: URL) -> Bool {
+        guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            return false
+        }
+        while let item = enumerator.nextObject() as? URL {
+            guard let values = try? item.resourceValues(forKeys: [.isRegularFileKey]),
+                  values.isRegularFile == true else { continue }
+            let name = item.lastPathComponent
+            if !name.hasPrefix("._") && name != ".DS_Store" { return true }
+        }
+        return false
+    }
+
+    nonisolated private static func copyMissingDirectoryContents(from source: URL, to destination: URL) throws {
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
+        for item in try fileManager.contentsOfDirectory(at: source, includingPropertiesForKeys: [.isDirectoryKey]) {
+            let name = item.lastPathComponent
+            if name.hasPrefix("._") || name == ".DS_Store" { continue }
+            let target = destination.appendingPathComponent(name)
+            let isDirectory = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            if isDirectory {
+                let targetIsDirectory = (try? target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                if targetIsDirectory {
+                    try copyMissingDirectoryContents(from: item, to: target)
+                } else if !fileManager.fileExists(atPath: target.path) {
+                    try fileManager.copyItem(at: item, to: target)
+                }
+            } else if !fileManager.fileExists(atPath: target.path) {
+                try fileManager.copyItem(at: item, to: target)
+            }
+        }
     }
 
     func exportGames(_ selectedGames: [Game], to destination: URL, includeSaves: Bool) {
@@ -894,15 +1001,72 @@ final class AppModel: ObservableObject {
             try (lines.joined(separator: "\n") + "\n").write(to: envURL, atomically: true, encoding: .utf8)
         }
         let saveSetup = includesSaves ? """
-        SAVE_ROOT="$SCRIPT_DIR/SaveData/\(titleID)"
-        if [ -d "$SAVE_ROOT" ]; then
-          export DM_ROOT="$SAVE_ROOT"
-          export DM_SAVE="$SAVE_ROOT/save"
-          export DM_TEMP="$SAVE_ROOT/temp"
-          export DM_PSO_USER="$SAVE_ROOT/pso_user.tsv"
-          export DMTitleID="\(titleID)"
+        PORTABLE_SAVE_ROOT="$SCRIPT_DIR/SaveData/\(titleID)"
+        SAVE_ROOT="$HOME/Library/Application Support/nxnative/\(titleID)"
+        if [ -d "$PORTABLE_SAVE_ROOT/save" ]; then
+          if [ ! -d "$SAVE_ROOT/save" ]; then
+            /bin/mkdir -p "$SAVE_ROOT"
+            /usr/bin/ditto "$PORTABLE_SAVE_ROOT/save" "$SAVE_ROOT/save"
+          elif ! /usr/bin/find "$SAVE_ROOT/save" -type f ! -name '._*' ! -name '.DS_Store' -print -quit | /usr/bin/grep -q .; then
+            /usr/bin/ditto "$PORTABLE_SAVE_ROOT/save/." "$SAVE_ROOT/save"
+          fi
+          for name in env.txt pso_user.tsv; do
+            if [ ! -e "$SAVE_ROOT/$name" ] && [ -f "$PORTABLE_SAVE_ROOT/$name" ]; then
+              /bin/mkdir -p "$SAVE_ROOT"
+              /bin/cp -p "$PORTABLE_SAVE_ROOT/$name" "$SAVE_ROOT/$name"
+            fi
+          done
         fi
+        /bin/mkdir -p "$SAVE_ROOT/save" "$SAVE_ROOT/temp"
+        export DM_ROOT="$SAVE_ROOT"
+        export DM_SAVE="$SAVE_ROOT/save"
+        export DM_TEMP="$SAVE_ROOT/temp"
+        export DM_PSO_USER="$SAVE_ROOT/pso_user.tsv"
+        export DMTitleID="\(titleID)"
         """ : ""
+        let backgroundLaunch = includesSaves ? """
+        nohup /bin/bash -c '
+          set -e
+          APP_PATH="$1"
+          LOG_FILE="$2"
+          PORTABLE_SAVE_ROOT="$3"
+          SAVE_ROOT="$4"
+          SCRIPT_DIR="$5"
+          if /usr/bin/open -W -a "$APP_PATH" >> "$LOG_FILE" 2>&1; then
+            :
+          else
+            status=$?
+            printf "LaunchServices failed with status %s; save sync was skipped.\\n" "$status" >> "$LOG_FILE"
+            exit "$status"
+          fi
+          if [ -d "$SAVE_ROOT/save" ]; then
+            BACKUP_ROOT="$SCRIPT_DIR/SaveData/.nxmanager-save-backup/\(titleID)"
+            if [ -d "$PORTABLE_SAVE_ROOT/save" ] && [ ! -d "$BACKUP_ROOT/save" ]; then
+              /bin/mkdir -p "$BACKUP_ROOT"
+              /usr/bin/ditto "$PORTABLE_SAVE_ROOT/save" "$BACKUP_ROOT/save"
+              for name in env.txt pso_user.tsv; do
+                if [ -f "$PORTABLE_SAVE_ROOT/$name" ] && [ ! -e "$BACKUP_ROOT/$name" ]; then
+                  /bin/cp -p "$PORTABLE_SAVE_ROOT/$name" "$BACKUP_ROOT/$name"
+                fi
+              done
+            fi
+            /bin/mkdir -p "$PORTABLE_SAVE_ROOT/save"
+            /usr/bin/ditto "$SAVE_ROOT/save/." "$PORTABLE_SAVE_ROOT/save"
+            for name in env.txt pso_user.tsv; do
+              if [ -f "$SAVE_ROOT/$name" ]; then
+                /bin/cp -p "$SAVE_ROOT/$name" "$PORTABLE_SAVE_ROOT/$name"
+              fi
+            done
+            printf "Saved APFS data back to the export folder.\\n" >> "$LOG_FILE"
+          fi
+        ' _ "$APP_PATH" "$LOG_FILE" "$PORTABLE_SAVE_ROOT" "$SAVE_ROOT" "$SCRIPT_DIR" >> "$LOG_FILE" 2>&1 </dev/null &
+        OPEN_PID=$!
+        printf 'LaunchServices request started in background (PID %s). Active saves use the APFS folder at %s.\\n' "$OPEN_PID" "$SAVE_ROOT" >> "$LOG_FILE"
+        """ : """
+        nohup /usr/bin/open -a "$APP_PATH" >> "$LOG_FILE" 2>&1 </dev/null &
+        OPEN_PID=$!
+        printf 'LaunchServices request started in background (PID %s). macOS may still be verifying the app.\\n' "$OPEN_PID" >> "$LOG_FILE"
+        """
         let quotedAppName = "'" + appName.replacingOccurrences(of: "'", with: "'\\''") + "'"
         let script = """
         #!/bin/bash
@@ -935,9 +1099,7 @@ final class AppModel: ObservableObject {
           done < "$CONFIG_FILE"
         fi
         printf 'Requesting LaunchServices to open %s\\n' "$APP_PATH" >> "$LOG_FILE"
-        nohup /usr/bin/open -a "$APP_PATH" >> "$LOG_FILE" 2>&1 </dev/null &
-        OPEN_PID=$!
-        printf 'LaunchServices request started in background (PID %s). macOS may still be verifying the app.\\n' "$OPEN_PID" >> "$LOG_FILE"
+        \(backgroundLaunch)
         /usr/bin/osascript -e 'display notification "The game is starting. See Launch Game.log if it fails." with title "NXManager"' >/dev/null 2>&1 || true
         """
         let finalApp = root.appendingPathComponent("Launch Game.app", isDirectory: true)
@@ -1658,7 +1820,7 @@ final class AppModel: ObservableObject {
         let bundleIdentifier = Bundle(url: app.fileURL)?.bundleIdentifier
             ?? "org.nxnative.\(titleID.lowercased())"
         guard beginGameLaunch(bundleIdentifier: bundleIdentifier, gameName: game.name) else { return }
-        guard let portableSavePath = game.portableSavePath else {
+        guard game.portableSavePath != nil else {
             if let transferRoot = Self.transferRoot(containing: app.fileURL) {
                 let settings = Self.controllerSettings(titleID: titleID, saveRoot: nil, transferRoot: transferRoot)
                 try? Self.writeTransferLauncher(in: transferRoot, titleID: titleID, includesSaves: false,
@@ -1675,8 +1837,8 @@ final class AppModel: ObservableObject {
             }
             return
         }
-        let saveRoot = URL(fileURLWithPath: portableSavePath, isDirectory: true)
         do {
+            let saveRoot = try effectiveSaveRoot(for: game, titleID: titleID)
             try FileManager.default.createDirectory(at: saveRoot, withIntermediateDirectories: true)
             let configuration = NSWorkspace.OpenConfiguration()
             let transferRoot = Self.transferRoot(containing: app.fileURL)
