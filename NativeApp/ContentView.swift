@@ -786,7 +786,6 @@ private struct GamePoster: View {
             Text(statusDescription)
                 .font(.system(size: max(13, posterSize * 0.052))).foregroundStyle(.secondary).lineLimit(1).frame(width: posterSize, alignment: .leading)
         }
-        .scaleEffect(isFocused ? 1.015 : 1)
         .contentShape(Rectangle())
     }
 
@@ -2553,7 +2552,6 @@ struct GameDetailView: View {
                         }
                     }
                 }
-                Spacer(minLength: 0)
             }
             if model.buildGameID == current.id {
                 ProgressView(value: model.buildFraction).progressViewStyle(.linear)
@@ -2618,7 +2616,7 @@ struct GameDetailView: View {
             Text(model.fullDeletionSummary(for: current))
         }
         .padding(32)
-        .frame(minWidth: 790, idealWidth: 1000, maxWidth: 1200, minHeight: 620, idealHeight: 720)
+        .frame(minWidth: 900, idealWidth: 1040, maxWidth: 1200, minHeight: 560, idealHeight: 620)
         .onAppear { titleDraft = current.name }
     }
 
