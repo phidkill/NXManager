@@ -1002,8 +1002,14 @@ final class AppModel: ObservableObject {
         }
         let saveSetup = includesSaves ? """
         PORTABLE_SAVE_ROOT="$SCRIPT_DIR/SaveData/\(titleID)"
-        SAVE_ROOT="$HOME/Library/Application Support/nxnative/\(titleID)"
-        if [ -d "$PORTABLE_SAVE_ROOT/save" ]; then
+        SAVE_DEVICE=$(/bin/df -P "$PORTABLE_SAVE_ROOT" 2>/dev/null | /usr/bin/awk 'END {print $1}' || true)
+        SAVE_FILESYSTEM=$(/usr/sbin/diskutil info "$SAVE_DEVICE" 2>/dev/null | /usr/bin/awk -F': *' '/Type \\(Bundle\\)/ {print $2; exit}' || true)
+        if [ "$SAVE_FILESYSTEM" = "apfs" ]; then
+          SAVE_ROOT="$PORTABLE_SAVE_ROOT"
+        else
+          SAVE_ROOT="$HOME/Library/Application Support/nxnative/\(titleID)"
+        fi
+        if [ "$SAVE_ROOT" != "$PORTABLE_SAVE_ROOT" ] && [ -d "$PORTABLE_SAVE_ROOT/save" ]; then
           if [ ! -d "$SAVE_ROOT/save" ]; then
             /bin/mkdir -p "$SAVE_ROOT"
             /usr/bin/ditto "$PORTABLE_SAVE_ROOT/save" "$SAVE_ROOT/save"
@@ -1039,7 +1045,9 @@ final class AppModel: ObservableObject {
             printf "LaunchServices failed with status %s; save sync was skipped.\\n" "$status" >> "$LOG_FILE"
             exit "$status"
           fi
-          if [ -d "$SAVE_ROOT/save" ]; then
+          if [ "$SAVE_ROOT" = "$PORTABLE_SAVE_ROOT" ]; then
+            printf "Using the exported APFS save folder directly.\\n" >> "$LOG_FILE"
+          elif [ -d "$SAVE_ROOT/save" ]; then
             BACKUP_ROOT="$SCRIPT_DIR/SaveData/.nxmanager-save-backup/\(titleID)"
             if [ -d "$PORTABLE_SAVE_ROOT/save" ] && [ ! -d "$BACKUP_ROOT/save" ]; then
               /bin/mkdir -p "$BACKUP_ROOT"
@@ -1061,7 +1069,7 @@ final class AppModel: ObservableObject {
           fi
         ' _ "$APP_PATH" "$LOG_FILE" "$PORTABLE_SAVE_ROOT" "$SAVE_ROOT" "$SCRIPT_DIR" >> "$LOG_FILE" 2>&1 </dev/null &
         OPEN_PID=$!
-        printf 'LaunchServices request started in background (PID %s). Active saves use the APFS folder at %s.\\n' "$OPEN_PID" "$SAVE_ROOT" >> "$LOG_FILE"
+        printf 'LaunchServices request started in background (PID %s). Active saves use %s.\\n' "$OPEN_PID" "$SAVE_ROOT" >> "$LOG_FILE"
         """ : """
         nohup /usr/bin/open -a "$APP_PATH" >> "$LOG_FILE" 2>&1 </dev/null &
         OPEN_PID=$!
