@@ -1161,12 +1161,12 @@ private struct TransfersView: View {
             }
 
             Section("Load games from a transfer folder") {
-                Text("Choose a folder containing NXManager game folders. The games will appear in your library and continue to launch from their transferred location.")
+                Text("Choose the game's transfer folder itself (the folder containing nxmanager-transfer.json). NXManager copies its apps, packages, and selected saves into local storage, so the source drive can be disconnected afterward.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Load saves with the games", isOn: $importSaves)
                 HStack {
-                    Button(importFolder.map { "Source: \($0.path)" } ?? "Choose Transfer Folder…", systemImage: "folder.badge.plus") {
-                        chooseFolder(title: "Choose a folder containing NXManager game transfers") { importFolder = $0 }
+                    Button(importFolder.map { "Transfer: \($0.path)" } ?? "Choose Game Transfer Folder…", systemImage: "folder.badge.plus") {
+                        chooseFolder(title: "Choose the game transfer folder itself") { importFolder = $0 }
                     }
                     Spacer()
                     Button("Load Games", systemImage: "square.and.arrow.down") {
@@ -1174,7 +1174,13 @@ private struct TransfersView: View {
                         model.importGames(from: importFolder, includeSaves: importSaves)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(importFolder == nil)
+                    .disabled(importFolder == nil || model.transferBusy)
+                }
+                if model.transferBusy {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.transferProgressMessage).font(.caption)
+                        ProgressView().progressViewStyle(.linear)
+                    }
                 }
             }
 

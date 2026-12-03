@@ -85,7 +85,7 @@ After a successful transfer, NXManager updates the library's app, package, build
 
 NXManager then offers separate choices to move the original app(s), original save folder(s), or both to the Trash. Keeping an original does not make NXManager launch from it again; the library already points to the transfer. If no saves are included, the game continues using NXNative's normal per-title save location.
 
-To receive a transfer, choose its parent folder under **Load games from a transfer folder** and choose whether to load its saves. NXManager reads `nxmanager-transfer.json`, resolves files relative to the transfer folder, and stores those paths in the receiving library. If the transfer folder or its drive is unavailable later, the game is marked unavailable until its app is reconnected or the drive returns.
+To receive a transfer, choose the game's folder itself under **Load games from a transfer folder**—the folder containing `nxmanager-transfer.json`—and choose whether to include its saves. NXManager copies the transfer into `~/Library/Application Support/NXManager/Data/ImportedTransfers/`, including its compiled apps, packages, launcher, controller settings, and selected save data. It updates the library and package links to those local copies, so the source drive can be disconnected or removed after import. The source transfer is left untouched. If a game with the same title ID is already in the library, its old app, package, and save references are replaced with the local imported paths.
 
 ## Artwork and package identification
 

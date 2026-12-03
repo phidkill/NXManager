@@ -808,70 +808,167 @@ final class AppModel: ObservableObject {
     }
 
     func importGames(from source: URL, includeSaves: Bool) {
+        guard !transferBusy else { return }
+        transferBusy = true
+        transferProgress = 0
+        transferProgressMessage = "Checking the selected transfer folder…"
         let access = source.startAccessingSecurityScopedResource()
-        defer { if access { source.stopAccessingSecurityScopedResource() } }
-        let fileManager = FileManager.default
-        do {
-            let folders = try fileManager.contentsOfDirectory(at: source, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
-                .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            var pendingImports: [Game] = []
-            for folder in folders {
-                let manifestURL = folder.appendingPathComponent("nxmanager-transfer.json")
-                guard fileManager.fileExists(atPath: manifestURL.path) else { continue }
-                let manifest = try JSONDecoder().decode(NXManagerTransfer.self, from: Data(contentsOf: manifestURL))
-                guard manifest.formatVersion == 1 else { throw Self.transferError("This NXManager transfer uses an unsupported format version.") }
-                var game = manifest.game
-                game.packages = try game.packages.map { item in
-                    var resolved = item
-                    resolved.path = try Self.transferURL(item.path, inside: folder).path
-                    return resolved
-                }
-                game.compiledApps = try game.compiledApps.map { item in
-                    var resolved = item
-                    resolved.path = try Self.transferURL(item.path, inside: folder).path
-                    guard fileManager.fileExists(atPath: resolved.path) else {
-                        throw Self.transferError("The transferred game app is missing: \(resolved.path)")
+        let localTransferRoot = support.appendingPathComponent("Data/ImportedTransfers", isDirectory: true)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            defer { if access { source.stopAccessingSecurityScopedResource() } }
+            do {
+                let game = try Self.prepareLocalTransferImport(from: source, to: localTransferRoot,
+                                                               includeSaves: includeSaves) { fraction, message in
+                    Task { @MainActor [weak self] in
+                        self?.transferProgress = fraction
+                        self?.transferProgressMessage = message
                     }
-                    return resolved
                 }
-                if let path = game.builtAppPath { game.builtAppPath = try Self.transferURL(path, inside: folder).path }
-                if let path = game.managedBuildAppPath { game.managedBuildAppPath = try Self.transferURL(path, inside: folder).path }
-                let relativeSavePath = manifest.game.portableSavePath
-                if includeSaves, let relativeSavePath {
-                    let savedFolder = try Self.transferURL(relativeSavePath, inside: folder)
-                    guard (try? savedFolder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-                        throw Self.transferError("The save folder is missing from \(folder.lastPathComponent).")
+                await MainActor.run {
+                    guard let self else { return }
+                    do {
+                        if let index = self.games.firstIndex(where: { $0.id == game.id }) {
+                            // Replace old drive references with the complete local copy from this transfer.
+                            self.games[index] = game
+                        } else {
+                            self.games.append(game)
+                        }
+                        try self.refreshPackageLinks(for: game)
+                        self.games.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                        if self.saveLibrary() {
+                            self.selectedSection = .library
+                            self.selectedGameID = game.id
+                            self.alertMessage = "Imported \(game.name) into local storage. Its apps, packages, and selected saves no longer depend on the transfer drive. The original transfer was left untouched."
+                        }
+                    } catch {
+                        self.alertMessage = "The transfer was copied locally, but NXManager could not update its library: \(error.localizedDescription)"
                     }
-                    game.portableSavePath = savedFolder.path
-                } else {
-                    game.portableSavePath = nil
+                    self.transferBusy = false
+                    self.transferProgress = nil
+                    self.transferProgressMessage = ""
                 }
+            } catch {
+                await MainActor.run {
+                    self?.alertMessage = "The game could not be imported: \(error.localizedDescription)"
+                    self?.transferBusy = false
+                    self?.transferProgress = nil
+                    self?.transferProgressMessage = ""
+                }
+            }
+        }
+    }
 
-                pendingImports.append(game)
+    nonisolated private static func prepareLocalTransferImport(from source: URL, to localRoot: URL,
+                                                               includeSaves: Bool,
+                                                               progress: @escaping @Sendable (Double, String) -> Void) throws -> Game {
+        let fileManager = FileManager.default
+        guard (try? source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+            throw transferError("Choose the game's transfer folder itself, not its parent folder.")
+        }
+        let sourceManifest = source.appendingPathComponent("nxmanager-transfer.json")
+        guard fileManager.fileExists(atPath: sourceManifest.path) else {
+            throw transferError("This folder is not a game transfer. Select the folder containing nxmanager-transfer.json, not the folder above it.")
+        }
+        let manifest = try JSONDecoder().decode(NXManagerTransfer.self, from: Data(contentsOf: sourceManifest))
+        guard manifest.formatVersion == 1 else {
+            throw transferError("This NXManager transfer uses an unsupported format version.")
+        }
+
+        let safeName = manifest.game.name
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        let importID = UUID().uuidString
+        let staging = localRoot.appendingPathComponent(".\(safeName)-\(importID).tmp", isDirectory: true)
+        let destination = localRoot.appendingPathComponent("\(safeName)-\(importID)", isDirectory: true)
+        do {
+            try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+            let entries = try fileManager.contentsOfDirectory(at: source, includingPropertiesForKeys: [.isDirectoryKey])
+                .filter { includeSaves || $0.lastPathComponent.caseInsensitiveCompare("SaveData") != .orderedSame }
+            guard !entries.isEmpty else { throw transferError("The selected transfer folder is empty.") }
+            for (index, item) in entries.enumerated() {
+                progress(Double(index) / Double(entries.count), "Copying \(item.lastPathComponent) into local storage…")
+                try fileManager.copyItem(at: item, to: staging.appendingPathComponent(item.lastPathComponent))
             }
-            guard !pendingImports.isEmpty else { throw Self.transferError("No NXManager transfer folders were found in the selected folder.") }
-            for game in pendingImports {
-                if let existingIndex = games.firstIndex(where: { $0.id == game.id }) {
-                    var existing = games[existingIndex]
-                    for package in game.packages where !existing.packages.contains(where: { $0.path == package.path }) {
-                        existing.packages.append(package)
-                    }
-                    for app in game.compiledApps where !existing.allCompiledApps.contains(where: { $0.path == app.path }) {
-                        existing.compiledApps.append(app)
-                    }
-                    if includeSaves { existing.portableSavePath = game.portableSavePath }
-                    games[existingIndex] = existing
-                } else {
-                    games.append(game)
+
+            var game = manifest.game
+            game.packages = try game.packages.map { item in
+                var local = item
+                local.path = try transferURL(item.path, inside: staging).path
+                guard fileManager.fileExists(atPath: local.path) else {
+                    throw transferError("The transferred package is missing: \(local.path)")
+                }
+                return local
+            }
+            game.compiledApps = try game.compiledApps.map { item in
+                var local = item
+                local.path = try transferURL(item.path, inside: staging).path
+                guard fileManager.fileExists(atPath: local.path) else {
+                    throw transferError("The transferred game app is missing: \(local.path)")
+                }
+                return local
+            }
+            if let path = game.builtAppPath {
+                let local = try transferURL(path, inside: staging)
+                game.builtAppPath = fileManager.fileExists(atPath: local.path) ? local.path : nil
+            }
+            if let path = game.managedBuildAppPath {
+                let local = try transferURL(path, inside: staging)
+                game.managedBuildAppPath = fileManager.fileExists(atPath: local.path) ? local.path : nil
+            }
+            if includeSaves, let relativeSavePath = manifest.game.portableSavePath {
+                let savedFolder = try transferURL(relativeSavePath, inside: staging)
+                guard (try? savedFolder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+                    throw transferError("The save folder is missing from the selected transfer.")
+                }
+                game.portableSavePath = savedFolder.path
+            } else {
+                game.portableSavePath = nil
+            }
+
+            let assetFolder = staging.appendingPathComponent("LibraryAssets", isDirectory: true)
+            var assetIndex = 0
+            func localizeAsset(_ path: String?) -> String? {
+                guard let path, fileManager.fileExists(atPath: path) else { return nil }
+                let sourceAsset = URL(fileURLWithPath: path)
+                let target = assetFolder.appendingPathComponent("\(assetIndex)-\(sourceAsset.lastPathComponent)")
+                assetIndex += 1
+                do {
+                    try fileManager.createDirectory(at: assetFolder, withIntermediateDirectories: true)
+                    try fileManager.copyItem(at: sourceAsset, to: target)
+                    return target.path
+                } catch {
+                    return nil
                 }
             }
-            for game in pendingImports { try refreshPackageLinks(for: game) }
-            games.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            guard saveLibrary() else { return }
-            selectedSection = .library
-            alertMessage = "Imported \(pendingImports.count) game(s)\(includeSaves ? " with saves" : " without saves")."
+            game.coverPath = localizeAsset(game.coverPath)
+            game.apiCoverPath = localizeAsset(game.apiCoverPath)
+            game.buildIconPath = localizeAsset(game.buildIconPath)
+            game.bannerPath = localizeAsset(game.bannerPath)
+
+            guard !game.compiledApps.isEmpty || !game.packages.isEmpty else {
+                throw transferError("This transfer contains neither a compiled app nor a game package.")
+            }
+            progress(0.95, "Finalizing the local game copy…")
+            try fileManager.moveItem(at: staging, to: destination)
+            // Paths resolved against staging become valid under the finalized directory.
+            func finalizedPath(_ path: String?) -> String? {
+                guard let path else { return nil }
+                return destination.appendingPathComponent(String(path.dropFirst(staging.path.count + 1))).path
+            }
+            for index in game.packages.indices { game.packages[index].path = finalizedPath(game.packages[index].path) ?? game.packages[index].path }
+            for index in game.compiledApps.indices { game.compiledApps[index].path = finalizedPath(game.compiledApps[index].path) ?? game.compiledApps[index].path }
+            game.builtAppPath = finalizedPath(game.builtAppPath)
+            game.managedBuildAppPath = finalizedPath(game.managedBuildAppPath)
+            game.portableSavePath = finalizedPath(game.portableSavePath)
+            game.coverPath = finalizedPath(game.coverPath)
+            game.apiCoverPath = finalizedPath(game.apiCoverPath)
+            game.buildIconPath = finalizedPath(game.buildIconPath)
+            game.bannerPath = finalizedPath(game.bannerPath)
+            progress(1, "Local copy complete")
+            return game
         } catch {
-            alertMessage = "The games could not be imported: \(error.localizedDescription)"
+            try? fileManager.removeItem(at: staging)
+            throw error
         }
     }
 
@@ -1248,7 +1345,7 @@ final class AppModel: ObservableObject {
         return nil
     }
 
-    private static func transferURL(_ relativePath: String, inside folder: URL) throws -> URL {
+    nonisolated private static func transferURL(_ relativePath: String, inside folder: URL) throws -> URL {
         guard !relativePath.hasPrefix("/"), !relativePath.split(separator: "/").contains("..") else {
             throw transferError("The transfer manifest contains an invalid relative path.")
         }
