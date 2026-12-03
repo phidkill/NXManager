@@ -15,9 +15,8 @@ xcuserdata/
 *.xcarchive/
 *.dSYM/
 
-# Generated app bundles and archives
-dist/*.app/
-dist/*.zip
+# Generated build output
+dist/
 
 # Local credentials and signing material
 .env

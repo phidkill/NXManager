@@ -10,7 +10,7 @@ Build the app on an Apple Silicon Mac with Xcode and its command-line tools sele
 ./build_macos.sh
 ```
 
-The script builds the native SwiftUI app (macOS 14 deployment target) and creates `dist/NXManager.app`. Open it with:
+The script keeps Xcode's intermediate files under `build/native` and creates the packaged app only at `dist/NXManager.app`. Open it with:
 
 ```bash
 open dist/NXManager.app
