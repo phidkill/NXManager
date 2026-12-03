@@ -905,6 +905,7 @@ final class AppModel: ObservableObject {
                 guard fileManager.fileExists(atPath: local.path) else {
                     throw transferError("The transferred game app is missing: \(local.path)")
                 }
+                try prepareTransferredApp(in: URL(fileURLWithPath: local.path, isDirectory: true))
                 return local
             }
             if let path = game.builtAppPath {
@@ -1253,6 +1254,44 @@ final class AppModel: ObservableObject {
         // Keep the copied app's existing signature intact. Export settings are
         // supplied by the adjacent Controller.env through Launch Game.app.
         try removeAppleDoubleMetadata(in: appURL)
+        let (verifyStatus, verifyOutput) = try runCodeSign(["--verify", "--strict", "--verbose=4", appURL.path])
+        guard verifyStatus != 0 else { return }
+
+        // A previous NXManager build could add env.txt after the app was signed.
+        // Repair only that known, narrowly scoped ad-hoc signature mismatch.
+        let expectedAddedFile = "file added: \(appURL.path)/Contents/Resources/dm/env.txt"
+        let reportedIssues = verifyOutput.components(separatedBy: .newlines).filter {
+            $0.hasPrefix("file added:") || $0.hasPrefix("file modified:") || $0.hasPrefix("file missing:")
+        }
+        guard reportedIssues == [expectedAddedFile] else {
+            throw transferError("The game app's signature does not match its contents, and NXManager could not safely repair it: \(verifyOutput.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+
+        let (detailStatus, detailOutput) = try runCodeSign(["-dv", "--verbose=2", appURL.path])
+        guard detailStatus == 0, detailOutput.contains("Signature=adhoc") else {
+            throw transferError("The game app's signature is not ad-hoc, so NXManager left it unchanged.")
+        }
+        let (signStatus, signOutput) = try runCodeSign(["--force", "--sign", "-", appURL.path])
+        guard signStatus == 0 else {
+            throw transferError("The copied game app could not be re-signed: \(signOutput.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        let (finalStatus, finalOutput) = try runCodeSign(["--verify", "--strict", "--verbose=2", appURL.path])
+        guard finalStatus == 0 else {
+            throw transferError("The copied game app still fails signature verification: \(finalOutput.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+    }
+
+    nonisolated private static func runCodeSign(_ arguments: [String]) throws -> (Int32, String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = arguments
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
     nonisolated private static func removeAppleDoubleMetadata(in appURL: URL) throws {
