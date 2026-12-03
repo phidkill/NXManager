@@ -916,6 +916,13 @@ final class AppModel: ObservableObject {
           done
         fi
         if [ -z "$APP_PATH" ]; then echo "No game app found under $SCRIPT_DIR/Apps"; exit 1; fi
+        GAME_EXECUTABLE="$APP_PATH/Contents/MacOS/nxnative"
+        LOG_FILE="$SCRIPT_DIR/Launch Game.log"
+        if [ ! -x "$GAME_EXECUTABLE" ]; then
+          printf 'Game executable is missing or not executable: %s\\n' "$GAME_EXECUTABLE" >> "$LOG_FILE"
+          /usr/bin/osascript -e 'display alert "NXManager could not start this game" message "See Launch Game.log in the transfer folder."' >/dev/null 2>&1 || true
+          exit 1
+        fi
         \(saveSetup)
         CONFIG_FILE="$SCRIPT_DIR/Controller.env"
         if [ -f "$CONFIG_FILE" ]; then
@@ -926,7 +933,11 @@ final class AppModel: ObservableObject {
             esac
           done < "$CONFIG_FILE"
         fi
-        exec "$APP_PATH/Contents/MacOS/nxnative" >/dev/null 2>&1
+        printf 'Requesting LaunchServices to open %s\\n' "$APP_PATH" >> "$LOG_FILE"
+        nohup /usr/bin/open -n -a "$APP_PATH" >> "$LOG_FILE" 2>&1 </dev/null &
+        OPEN_PID=$!
+        printf 'LaunchServices request started in background (PID %s). macOS may still be verifying the app.\\n' "$OPEN_PID" >> "$LOG_FILE"
+        /usr/bin/osascript -e 'display notification "The game is starting. See Launch Game.log if it fails." with title "NXManager"' >/dev/null 2>&1 || true
         """
         let finalApp = root.appendingPathComponent("Launch Game.app", isDirectory: true)
         let temporaryApp = root.appendingPathComponent(".Launch Game-\(UUID().uuidString).app", isDirectory: true)
