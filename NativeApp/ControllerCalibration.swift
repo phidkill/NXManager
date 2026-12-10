@@ -3,6 +3,33 @@ import Foundation
 import IOKit.hid
 
 enum ControllerNavigationInput {
+    enum DigitalInput: Hashable {
+        case button(Int)
+        case hat(Int)
+
+        init?(_ input: CapturedHIDInput) {
+            switch input.kind {
+            case .button where input.value > 0: self = .button(input.usage)
+            case .hat:
+                let direction = Int(input.value) - input.logicalMin
+                guard (0..<8).contains(direction), input.value <= Double(input.logicalMax) else { return nil }
+                self = .hat(direction)
+            default: return nil
+            }
+        }
+    }
+
+    static let directions: [(name: String, movement: Int)] = [
+        ("UP", -1), ("DOWN", 1), ("LEFT", -2), ("RIGHT", 2)
+    ]
+
+    static func mappedDirection(for input: DigitalInput, in profile: ControllerMappingProfile?) -> Int? {
+        directions.first { direction in
+            guard let captured = profile?.capturedInputs["button.\(direction.name)"] else { return false }
+            return DigitalInput(captured) == input
+        }?.movement
+    }
+
     enum ButtonAction: Equatable { case accept, back }
 
     /// Returns -2/2 for horizontal movement, -1/1 for vertical movement, and 0 while centered.
@@ -24,9 +51,6 @@ enum ControllerNavigationInput {
     static func buttonAction(usage: Int, acceptUsage: Int = 2, backUsage: Int = 1) -> ButtonAction? {
         if usage == backUsage { return .back }
         if usage == acceptUsage { return .accept }
-        // HID drivers disagree about the numbering of the four face buttons.
-        // With the default map, let any remaining face button launch as a fallback.
-        if acceptUsage == 2, backUsage == 1, (1...4).contains(usage) { return .accept }
         return nil
     }
 }
@@ -56,15 +80,6 @@ enum ControllerNavigationGrid {
         let row = current.row + direction
         let candidates = ordered.filter { $0.row == row }
         return candidates.min(by: { abs($0.column - current.column) < abs($1.column - current.column) })?.id ?? current.id
-    }
-
-    static func sequentialDestination(currentID: String?, direction: Int,
-                                      entries: [ControllerNavigationEntry]) -> String? {
-        let ordered = entries.sorted(by: isBefore)
-        guard !ordered.isEmpty else { return nil }
-        let currentIndex = ordered.firstIndex(where: { $0.id == currentID }) ?? 0
-        let step = direction < 0 ? -1 : direction > 0 ? 1 : 0
-        return ordered[min(max(currentIndex + step, 0), ordered.count - 1)].id
     }
 
     @discardableResult
@@ -140,6 +155,8 @@ struct ControllerMappingProfile: Codable, Identifiable, Equatable {
     var buttonUsages: [String: String]
     var capturedInputs: [String: CapturedHIDInput]
     var compatibility: [String: Bool]
+
+    var isConsoleOnly: Bool { gameTitleID.isEmpty }
 }
 
 enum ControllerProfileStore {

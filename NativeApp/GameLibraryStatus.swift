@@ -5,17 +5,19 @@ import ImageIO
 enum ArtworkSizing {
     private static let imageCache = NSCache<NSString, NSImage>()
 
-    static func loadImage(at path: String, maxPixelSize: Int, cropTransparentMargins: Bool) -> NSImage? {
-        let cacheKey = "\(path)|\(maxPixelSize)|\(cropTransparentMargins)" as NSString
+    static func loadImage(at path: String, maxPixelSize: Int, cropTransparentMargins: Bool, cropApplicationIcon: Bool, cacheKey: String) -> NSImage? {
+        let cacheKey = cacheKey as NSString
         if let cached = imageCache.object(forKey: cacheKey) { return cached }
         guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
               let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
                 kCGImageSourceShouldCacheImmediately: true
               ] as CFDictionary) else { return nil }
         let rendered = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        let result = cropTransparentMargins ? trimTransparentMargins(in: rendered) : rendered
+        let result = cropTransparentMargins || cropApplicationIcon
+            ? trimTransparentMargins(in: rendered, cropApplicationIcon: cropApplicationIcon) : rendered
         imageCache.setObject(result, forKey: cacheKey)
         return result
     }
@@ -35,7 +37,7 @@ enum ArtworkSizing {
         return image
     }
 
-    static func trimTransparentMargins(in image: NSImage, alphaThreshold: CGFloat = 0.03) -> NSImage {
+    static func trimTransparentMargins(in image: NSImage, alphaThreshold: CGFloat = 0.03, cropApplicationIcon: Bool = false) -> NSImage {
         guard let tiff = image.tiffRepresentation,
               let bitmap = NSBitmapImageRep(data: tiff),
               let cgImage = bitmap.cgImage else { return image }
@@ -56,13 +58,18 @@ enum ArtworkSizing {
         }
         guard didRender else { return image }
 
+        let threshold = cropApplicationIcon ? 0.97 : alphaThreshold
+        func isOpaque(_ x: Int, _ y: Int) -> Bool {
+            CGFloat(pixels[y * bytesPerRow + x * 4 + 3]) / 255 > threshold
+        }
+
         var minX = cgImage.width
         var minY = cgImage.height
         var maxX = -1
         var maxY = -1
         for y in 0..<cgImage.height {
             for x in 0..<cgImage.width {
-                guard CGFloat(pixels[(y * cgImage.width + x) * 4 + 3]) / 255 > alphaThreshold else { continue }
+                guard isOpaque(x, y) else { continue }
                 minX = min(minX, x)
                 minY = min(minY, y)
                 maxX = max(maxX, x)
@@ -70,8 +77,28 @@ enum ArtworkSizing {
             }
         }
 
-        guard maxX >= minX, maxY >= minY,
-              minX > 0 || minY > 0 || maxX < cgImage.width - 1 || maxY < cgImage.height - 1,
+        guard maxX >= minX, maxY >= minY else { return image }
+        if cropApplicationIcon {
+            // A macOS icon can have rounded corners and a translucent shadow inside its bitmap.
+            // Find the largest centered square inside the opaque portion of the icon.
+            let side = min(maxX - minX + 1, maxY - minY + 1)
+            for length in stride(from: side, through: max(1, side / 2), by: -1) {
+                let left = (minX + maxX + 1 - length) / 2
+                let top = (minY + maxY + 1 - length) / 2
+                let right = left + length - 1
+                let bottom = top + length - 1
+                if isOpaque(left, top) && isOpaque(right, top)
+                    && isOpaque(left, bottom) && isOpaque(right, bottom) {
+                    minX = left
+                    minY = top
+                    maxX = right
+                    maxY = bottom
+                    break
+                }
+            }
+        }
+
+        guard minX > 0 || minY > 0 || maxX < cgImage.width - 1 || maxY < cgImage.height - 1,
               let cropped = cgImage.cropping(to: CGRect(x: minX, y: minY,
                                                        width: maxX - minX + 1,
                                                        height: maxY - minY + 1)) else { return image }
@@ -85,23 +112,37 @@ struct AsyncArtwork: View {
     let path: String
     let maxPixelSize: Int
     var cropTransparentMargins = false
-    @State private var image: NSImage?
+    var cropApplicationIcon = false
+    var contentMode: ContentMode = .fit
+    @State private var loaded: (key: String, image: NSImage?)?
+
+    private var cacheKey: String {
+        let file = URL(fileURLWithPath: path)
+        let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        return "\(path)|\(maxPixelSize)|\(cropTransparentMargins)|\(cropApplicationIcon)|\(modified?.timeIntervalSinceReferenceDate ?? 0)"
+    }
 
     var body: some View {
         Group {
-            if let image {
+            if let loaded, loaded.key == cacheKey, let image = loaded.image {
                 Image(nsImage: image).interpolation(.medium).resizable()
+                    .aspectRatio(image.size.width / image.size.height, contentMode: contentMode)
             } else {
                 Color.clear
             }
         }
-        .task(id: "\(path)|\(maxPixelSize)|\(cropTransparentMargins)") {
+        .task(id: cacheKey) {
+            let key = cacheKey
             let path = path
             let maxPixelSize = maxPixelSize
             let crop = cropTransparentMargins
-            image = await Task.detached(priority: .userInitiated) {
-                ArtworkSizing.loadImage(at: path, maxPixelSize: maxPixelSize, cropTransparentMargins: crop)
+            let cropIcon = cropApplicationIcon
+            let image = await Task.detached(priority: .userInitiated) {
+                ArtworkSizing.loadImage(at: path, maxPixelSize: maxPixelSize, cropTransparentMargins: crop,
+                                        cropApplicationIcon: cropIcon, cacheKey: key)
             }.value
+            guard !Task.isCancelled else { return }
+            loaded = (key, image)
         }
     }
 }

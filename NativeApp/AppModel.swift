@@ -1939,6 +1939,41 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func savePlaybackSettings(_ settings: [String: String], for gameID: String) -> Bool {
+        guard let index = games.firstIndex(where: { $0.id == gameID }) else { return false }
+        let previous = games[index].playbackSettings
+        guard settings != previous else { return true }
+        games[index].playbackSettings = settings
+        guard saveLibrary() else {
+            games[index].playbackSettings = previous
+            return false
+        }
+        return true
+    }
+
+    func inheritedPlaybackSettings(for app: CompiledApp, game: Game, manifest: GamePlaybackSettings) -> [String: String] {
+        let preferences = Bundle(url: app.fileURL)?.bundleIdentifier.flatMap(UserDefaults.init(suiteName:))
+        var values = manifest.settings.reduce(into: [String: String]()) { result, setting in
+            result[setting.id] = preferences?.object(forKey: "launcher.\(setting.id)") as? String
+        }
+        let bundled = app.fileURL.appendingPathComponent("Contents/Resources/dm/env.txt")
+        values.merge(NXNativeHIDConfiguration.read(bundled)) { _, newer in newer }
+        if let titleID = NXTitleID.normalize(game.titleID) {
+            let transferRoot = Self.transferRoot(containing: app.fileURL)
+            let saveRoot = game.portableSavePath.map {
+                Self.normalizedSaveRoot(URL(fileURLWithPath: $0, isDirectory: true), titleID: titleID)
+            }
+            values.merge(Self.controllerSettings(titleID: titleID, saveRoot: saveRoot, transferRoot: transferRoot)) { _, newer in newer }
+        }
+        return manifest.effectiveValues(from: values)
+    }
+
+    private func playbackEnvironment(for app: CompiledApp, game: Game? = nil) -> [String: String] {
+        var environment = GamePlaybackSettings.load(from: app)?.overrides(from: game?.playbackSettings ?? [:]) ?? [:]
+        environment["DM_LAUNCHER"] = "0"
+        return environment
+    }
+
     func launch(_ game: Game) {
         guard let app = CompiledAppSelection.firstExisting(in: game.allCompiledApps) else {
             alertMessage = "No built game app could be found for \(game.name). Rebuild the game or add its compiled app again."
@@ -1954,6 +1989,7 @@ final class AppModel: ObservableObject {
         }
         guard let game = games.first(where: { $0.allCompiledApps.contains(where: { $0.id == app.id || $0.path == app.path }) }) else {
             let configuration = NSWorkspace.OpenConfiguration()
+            configuration.environment = playbackEnvironment(for: app)
             openGameApp(at: app.fileURL, configuration: configuration, gameName: app.name)
             return
         }
@@ -1964,6 +2000,7 @@ final class AppModel: ObservableObject {
         let bundleIdentifier = Bundle(url: app.fileURL)?.bundleIdentifier
             ?? "org.nxnative.\(titleID.lowercased())"
         guard beginGameLaunch(bundleIdentifier: bundleIdentifier, gameName: game.name) else { return }
+        let playback = playbackEnvironment(for: app, game: game)
         guard game.portableSavePath != nil else {
             if let transferRoot = Self.transferRoot(containing: app.fileURL) {
                 let settings = Self.controllerSettings(titleID: titleID, saveRoot: nil, transferRoot: transferRoot)
@@ -1971,11 +2008,12 @@ final class AppModel: ObservableObject {
                                                 appName: game.name.replacingOccurrences(of: "/", with: "-"), settings: settings)
                 try? Self.prepareExportedApp(in: app.fileURL, displayName: game.name, settings: settings)
                 let configuration = NSWorkspace.OpenConfiguration()
-                configuration.environment = settings
+                configuration.environment = settings.merging(playback) { _, selected in selected }
                 openGameApp(at: app.fileURL, configuration: configuration, gameName: game.name,
                             reservedBundleIdentifier: bundleIdentifier)
             } else {
                 let configuration = NSWorkspace.OpenConfiguration()
+                configuration.environment = playback
                 openGameApp(at: app.fileURL, configuration: configuration, gameName: game.name,
                             reservedBundleIdentifier: bundleIdentifier)
             }
@@ -2000,6 +2038,7 @@ final class AppModel: ObservableObject {
                 "DM_PSO_USER": saveRoot.appendingPathComponent("pso_user.tsv").path,
                 "DMTitleID": titleID
             ].merging(controllerSettings) { _, controllerValue in controllerValue }
+                .merging(playback) { _, selected in selected }
             openGameApp(at: app.fileURL, configuration: configuration, gameName: game.name,
                         reservedBundleIdentifier: bundleIdentifier)
         } catch {

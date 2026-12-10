@@ -26,7 +26,9 @@ git clone https://github.com/seedds/nxnative.git ~/Games/nxnative
 
 Then open NXManager → **Settings** → **NXNative Engine**, choose the engine folder, and select the cloned `nxnative` repository root—the folder containing `scripts/build_ipa_from_nsp.py`. Alternatively, choose **Install NXNative** in that section to have NXManager clone the separate project into its managed `Application Support/NXManager/Engine/nxnative` folder.
 
-The current setup wizard checks for Xcode and Python, helps select `prod.keys`, and can prepare the isolated Python environment and modules needed by the engine. Switch 1 builds require a readable `prod.keys`; Switch 2 NUP builds do not.
+The setup wizard checks for Xcode and Python, helps select `prod.keys`, and can prepare an isolated Python environment for NXNative. Switch 1 builds require readable `prod.keys`. Switch 2 NUP builds can proceed without that file.
+
+The optional **Controller** step sets up menu navigation before you import any games. Connect a controller, then use the macOS mapping or calibrate a raw HID controller. Choose **Later** to skip this step and finish setup. To return to it, open **Controller → Set Up Console Controls**.
 
 A complete, guided initializer for the full NXNative toolchain is planned. It will cover the required Python runtime, Xcode and Metal toolchain, and supporting tools such as Homebrew, Git, XcodeGen, zstd, glslang, and .NET. The current app does not install Xcode, Metal, Homebrew, or those system tools automatically; install them using the upstream instructions before building games. The exact requirements can change, so check [NXNative's README](https://github.com/seedds/nxnative) before setting up a machine.
 
@@ -50,6 +52,12 @@ NXManager stores its library and preferences under:
 ```
 
 Package files stay at their original paths; NXManager keeps links to them. NXNative's own saves, settings, screenshots, and logs remain in the locations documented by NXNative. Built apps are stored in the selected output folder and can be opened from Finder.
+
+## Per-game playback settings
+
+In **Games**, open **Game Details → Playback**. NXManager reads the compiled app’s NXNative settings manifest, so available options depend on the title and build. For example, a compatible Ocarina of Time build offers **Frame rate**, **Console mode**, **Dynamic resolution**, and **Game’s upscaler**. If several builds are available, select one to see the settings it supports. A saved override applies to any build of that game that accepts the value.
+
+Click **Save Settings** to keep your choices or **Save & Play** to apply them and start the game. **Play** in the library, details sheet, or Console Mode starts NXNative directly without its initial settings window. These changes apply on the next launch and require no rebuild. **Use NXNative Settings** clears NXManager’s overrides when saved. Settings left unset still follow NXNative’s existing configuration, including its per-title `env.txt` and saved launcher choices.
 
 ## Transfer games
 
@@ -91,13 +99,17 @@ During import, NXManager checks each copied app bundle's signature after removin
 
 ## Artwork and package identification
 
-In Game Details, **Choose Custom Library Poster** selects the image used as the sharp poster in the library and as the source image behind the game header. The header enlarges and blurs that image by default; for a custom poster, use **Blur custom cover in the game header** to turn the blur on or off. NXManager does not query an artwork API for library posters. **Choose Icon for Next Build** selects a separate icon embedded in the next built app, and **Rebuild from Source** clears a custom build icon and rebuilds with the source game's icon. For NUP packages only, NXManager can query TitleDB by Title ID for a fallback app icon if the package and built app do not provide one; this lookup does not change the library poster. If a NUP's Title ID is only learned during the first successful build, NXManager can retry the source-icon build with that app-icon fallback.
+In Game Details, **Choose Custom Library Poster** selects the image used as the sharp poster in the library and as the source image behind the game header. The header enlarges and blurs that image by default; for a custom poster, use **Blur custom cover in the game header** to turn the blur on or off. The library grid, Console Mode, and the details sheet use the same square crop for custom posters and extracted game icons. Portrait or landscape artwork can be cropped at the edges. The library uses existing cached artwork in place of a rounded macOS app icon when available. If only the app icon is available, the poster crops inside its rounded frame. Browsing the library does not trigger an artwork download. **Choose Icon for Next Build** selects a separate icon embedded in the next built app, and **Rebuild from Source** clears a custom build icon and rebuilds with the source game's icon. For NUP packages only, NXManager can query TitleDB by Title ID for a fallback app icon if the package and built app do not provide one; this lookup does not change the library poster. If a NUP's Title ID is only learned during the first successful build, NXManager can retry the source-icon build with that app-icon fallback.
 
 For Switch 1 packages, NXManager reads Title ID and version from common filename markers such as `[0100...][v0]`; NXNative performs the authoritative package analysis during its build. For Switch 2, select a `.nup` file directly or import a folder containing exactly one `.nup` file. NXNative reads the title metadata from the NUP container. After a successful build, NXManager also reads the Title ID from the generated app's `Info.plist` to enable save-folder shortcuts and, when needed, the NUP app-icon fallback lookup.
 
 ## Controllers
 
-The native controller setup can calibrate buttons, D-pad directions, and stick axes. Profiles are stored in NXManager. For raw HID controllers, the app can read and write the documented `DM_HID_MAP` and `DM_HID_LOG` settings in NXNative's per-game `env.txt`. The documented remapping covers the four face buttons; NXNative does not currently document stick-axis remapping through this interface.
+Open **Games → Controller** to browse the library in Console Mode. Use the left stick or D-pad to move the highlight, **A** to activate the focused game or menu action, and **B** to close the game settings sheet or leave Console Mode. Above the game grid are **Game Settings**, **Controller Setup**, and **Exit Mode**.
+
+Under **Controller → Set Up Console Controls**, macOS GameController devices use the system mapping. For raw HID, choose the controller and press the buttons you want to use for Confirm and Back, then each D-pad direction. You can keep the standard directions after mapping the two buttons. **Save Console Mapping** stores and selects the profile. Raw HID access may require enabling **Input Monitoring** for NXManager in macOS Privacy & Security settings.
+
+Console profiles work independently of mappings inside games. The **Create a Controller Profile** section calibrates game inputs and writes the supported face-button mapping to the selected game’s NXNative `env.txt` as `DM_HID_MAP`. This interface also exposes `DM_HID_LOG` for diagnosing raw HID input. NXNative uses its own stick-axis layout inside games.
 
 ## Build flow
 
@@ -113,7 +125,7 @@ Run the native unit checks with:
 ./tests/run_native_unit_tests.sh
 ```
 
-These checks cover Title ID validation, library status, HID configuration, and controller profile helpers. The macOS UI, physical controller behavior, engine installation, and real game builds still need on-device integration testing.
+These checks cover per-game settings persistence and validation, Title ID validation, library status, artwork sizing, controller navigation, and HID configuration. The macOS UI, physical controller behavior, engine installation, and real game builds still need on-device integration testing.
 
 ## Upstream references
 

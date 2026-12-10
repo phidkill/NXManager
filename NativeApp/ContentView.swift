@@ -47,19 +47,16 @@ private enum NXPalette {
 
     @Published private(set) var focusedID: String?
     @Published var enabled = false
-    @Published private(set) var registryRevision = 0
     private var items: [String: Item] = [:]
 
     func register(id: String, order: Int, row: Int, column: Int, action: @escaping () -> Void) {
         items[id] = Item(id: id, order: order, row: row, column: column, action: action)
-        registryRevision &+= 1
         if focusedID == nil { focusedID = orderedItems.first?.id }
     }
 
     func unregister(id: String) {
         guard items[id] != nil else { return }
         items[id] = nil
-        registryRevision &+= 1
         if focusedID == id { focusedID = orderedItems.first?.id }
     }
 
@@ -74,10 +71,10 @@ private enum NXPalette {
 
     func activate() {
         let entries = orderedItems
-        guard let id = ControllerNavigationGrid.activate(currentID: focusedID,
-                                                         entries: entries.map(\.navigationEntry),
-                                                         action: { items[$0]?.action() }) else { return }
+        guard let id = ControllerNavigationGrid.focusedID(currentID: focusedID,
+                                                           entries: entries.map(\.navigationEntry)) else { return }
         focusedID = id
+        items[id]?.action()
     }
 
     private var orderedItems: [Item] {
@@ -97,6 +94,7 @@ private struct ControllerNavigableModifier: ViewModifier {
     let row: Int
     let column: Int
     let cornerRadius: CGFloat
+    let enabled: Bool
     let action: () -> Void
 
     func body(content: Content) -> some View {
@@ -106,12 +104,18 @@ private struct ControllerNavigableModifier: ViewModifier {
                     .stroke(navigation.isFocused(id) ? Color.orange : Color.clear, lineWidth: 2.5)
                     .allowsHitTesting(false)
             }
-            .simultaneousGesture(TapGesture().onEnded { navigation.focus(id) })
-            .onAppear { navigation.register(id: id, order: order, row: row, column: column, action: action) }
-            .onChange(of: revision) { _, _ in navigation.register(id: id, order: order, row: row, column: column, action: action) }
-            .onChange(of: row) { _, _ in navigation.register(id: id, order: order, row: row, column: column, action: action) }
-            .onChange(of: column) { _, _ in navigation.register(id: id, order: order, row: row, column: column, action: action) }
+            .simultaneousGesture(TapGesture().onEnded { if enabled { navigation.focus(id) } })
+            .onAppear(perform: updateRegistration)
+            .onChange(of: revision) { _, _ in updateRegistration() }
+            .onChange(of: row) { _, _ in updateRegistration() }
+            .onChange(of: column) { _, _ in updateRegistration() }
+            .onChange(of: enabled) { _, _ in updateRegistration() }
             .onDisappear { navigation.unregister(id: id) }
+    }
+
+    private func updateRegistration() {
+        if enabled { navigation.register(id: id, order: order, row: row, column: column, action: action) }
+        else { navigation.unregister(id: id) }
     }
 }
 
@@ -119,10 +123,10 @@ private extension View {
     func controllerNavigable(id: String, order: Int,
                              revision: String = "",
                              row: Int = 0, column: Int = 0,
-                             cornerRadius: CGFloat = 8,
+                             cornerRadius: CGFloat = 8, enabled: Bool = true,
                              action: @escaping () -> Void) -> some View {
         modifier(ControllerNavigableModifier(id: id, order: order, revision: revision,
-                                             row: row, column: column, cornerRadius: cornerRadius, action: action))
+                                             row: row, column: column, cornerRadius: cornerRadius, enabled: enabled, action: action))
     }
 }
 
@@ -209,7 +213,7 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .environmentObject(controllerNavigation)
         .sheet(item: $local.showGame) { game in
-            GameDetailView(game: game)
+            GameDetailView(game: game, showPlayback: local.consoleMode)
                 .environmentObject(model)
         }
         .confirmationDialog(
@@ -251,17 +255,16 @@ struct ContentView: View {
             console.refresh()
         }
         .onChange(of: console.hasController) { _, connected in
-            if connected, !local.consoleMode {
+            if connected, !local.consoleMode, !local.showSetupWizard, local.showGame == nil,
+               didCompleteSetup, (model.selectedSection ?? .library) == .library {
                 setConsoleMode(true)
             } else if !connected, local.consoleMode {
                 setConsoleMode(false)
             }
         }
         .onChange(of: local.consoleMode) { _, enabled in
-            let canHandleInput = enabled && scenePhase == .active && NSApp.isActive
-            console.setActive(canHandleInput)
-            controllerNavigation.enabled = canHandleInput
-            if canHandleInput, let game = selectedLibraryGame {
+            updateControllerInputAvailability()
+            if enabled, let game = selectedConsolePlayableGame {
                 controllerNavigation.focus("games.card.\(game.id)")
                 synchronizeFocusedGame()
             }
@@ -275,30 +278,26 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             updateControllerInputAvailability()
         }
+        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
+            if NSApp.isActive { console.refresh() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in console.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in console.refresh() }
         .onAppear {
             controllerNavigation.enabled = canHandleControllerInput
             console.onMove = { direction in
-                guard canHandleControllerInput else { return }
-                let previousGameID = model.selectedGameID
+                guard local.consoleMode, local.showGame == nil else { return }
                 controllerNavigation.move(direction)
                 synchronizeFocusedGame()
-                if model.selectedGameID == previousGameID {
-                    moveSelectedConsoleGame(direction)
-                }
             }
             console.onAccept = {
-                guard canHandleControllerInput else { return }
-                if let game = selectedConsolePlayableGame {
-                    model.launch(game)
-                } else {
-                    controllerNavigation.activate()
-                }
+                guard local.consoleMode, local.showGame == nil else { return }
+                controllerNavigation.activate()
             }
             console.onBack = {
-                guard canHandleControllerInput else { return }
-                setConsoleMode(false)
+                guard local.consoleMode else { return }
+                if local.showGame != nil { local.showGame = nil }
+                else { setConsoleMode(false) }
             }
             console.setActive(canHandleControllerInput)
         }
@@ -325,21 +324,6 @@ struct ContentView: View {
     private var selectedConsolePlayableGame: Game? {
         guard !consolePlayableGames.isEmpty else { return nil }
         return consolePlayableGames.first(where: { $0.id == model.selectedGameID }) ?? consolePlayableGames.first
-    }
-
-    private func moveSelectedConsoleGame(_ direction: Int) {
-        let games = consolePlayableGames
-        let entries = games.enumerated().map { index, game in
-            ControllerNavigationEntry(id: game.id, order: index, row: 0, column: index)
-        }
-        guard let currentGame = selectedConsolePlayableGame,
-              let targetID = ControllerNavigationGrid.sequentialDestination(currentID: currentGame.id,
-                                                                              direction: direction,
-                                                                              entries: entries),
-              let targetIndex = games.firstIndex(where: { $0.id == targetID }) else { return }
-        model.selectedGameID = targetID
-        local.carouselIndex = model.games.firstIndex(where: { $0.id == targetID }) ?? targetIndex
-        controllerNavigation.focus("games.card.\(targetID)")
     }
 
     private func synchronizeFocusedGame() {
@@ -402,7 +386,7 @@ struct ContentView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Label("Controller Mode", systemImage: "gamecontroller.fill")
                                 .font(.title2.bold())
-                            Text("Choose a built game and press a face button to play.")
+                            Text("Choose a game to play or adjust its settings.")
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 8)
@@ -415,15 +399,29 @@ struct ContentView: View {
                         }
                         .padding(.horizontal, 12).padding(.vertical, 9)
                         .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
-                        Button { setConsoleMode(false) } label: {
-                            Label("Exit Mode", systemImage: "xmark.circle")
-                        }
-                        .buttonStyle(.bordered)
                     }
-                    HStack(spacing: 10) {
-                        controllerModeHint("MOVE", detail: "Stick or D-pad", symbol: "dpad")
-                        controllerModeHint("PLAY", detail: "A · X · Y", symbol: "gamecontroller")
-                        controllerModeHint("EXIT", detail: "B", symbol: "arrow.uturn.backward")
+                    HStack(spacing: 12) {
+                        controllerModeHint("Move", detail: "Left stick or D-pad", symbol: "dpad")
+                        controllerModeHint("Confirm", detail: "A", symbol: "a.circle")
+                        controllerModeHint("Back", detail: "B", symbol: "b.circle")
+                    }
+                    HStack {
+                        Button { consoleDetails() } label: { Label("Game Settings", systemImage: "slider.horizontal.3") }
+                            .buttonStyle(.bordered)
+                            .disabled(playableGames.isEmpty)
+                            .controllerNavigable(id: "console.settings", order: 0, row: 0, column: 0,
+                                                 enabled: !playableGames.isEmpty, action: consoleDetails)
+                        Button { openControllerSettings() } label: { Label("Controller Setup", systemImage: "gamecontroller") }
+                            .buttonStyle(.bordered)
+                            .controllerNavigable(id: "console.controller", order: 1, row: 0, column: 1,
+                                                 action: openControllerSettings)
+                        Button { setConsoleMode(false) } label: { Label("Exit Mode", systemImage: "xmark.circle") }
+                            .buttonStyle(.bordered)
+                            .controllerNavigable(id: "console.exit", order: 2, row: 0, column: 2) { setConsoleMode(false) }
+                    }
+                    if let issue = console.rawCaptureIssue {
+                        Label(issue, systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 .padding(20)
@@ -452,7 +450,7 @@ struct ContentView: View {
                                             let game = playableGames[index]
                                             GameLibraryTile(game: game, selected: model.selectedGameID == game.id,
                                                             consoleMode: true, navigationOrder: index,
-                                                            navigationRow: row, navigationColumn: index - start) {
+                                                            navigationRow: row + 1, navigationColumn: index - start) {
                                                 model.selectedGameID = game.id
                                                 local.carouselIndex = model.games.firstIndex(where: { $0.id == game.id }) ?? index
                                                 model.launch(game)
@@ -488,6 +486,15 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func consoleDetails() {
+        local.showGame = selectedConsolePlayableGame
+    }
+
+    private func openControllerSettings() {
+        setConsoleMode(false)
+        model.selectedSection = .controller
     }
 
     private func controllerModeHint(_ title: String, detail: String, symbol: String) -> some View {
@@ -661,7 +668,7 @@ struct ContentView: View {
         return ZStack(alignment: .leading) {
             GeometryReader { geometry in
                 if let bannerPath {
-                    AsyncArtwork(path: bannerPath, maxPixelSize: 1400).scaledToFill()
+                    AsyncArtwork(path: bannerPath, maxPixelSize: 1400, contentMode: .fill)
                         .frame(width: geometry.size.width, height: geometry.size.height)
                         .clipped()
                         .overlay(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.72))
@@ -726,7 +733,7 @@ struct ContentView: View {
 
     private func setConsoleMode(_ enabled: Bool) {
         guard local.consoleMode != enabled else { return }
-        let selectedGame = selectedLibraryGame
+        let selectedGame = selectedConsolePlayableGame
         local.consoleMode = enabled
         controllerNavigation.enabled = enabled
         if enabled {
@@ -761,8 +768,7 @@ private struct GamePoster: View {
         VStack(alignment: .leading, spacing: 9) {
             ZStack(alignment: .bottomLeading) {
                 if let path = game.displayCoverPath {
-                    CoverArtwork(path: path, size: posterSize,
-                                 cropTransparentMargins: URL(fileURLWithPath: path).lastPathComponent.hasSuffix("-icon.png"))
+                    CoverArtwork(path: path, size: posterSize)
                 } else {
                     LinearGradient(colors: palette, startPoint: .topLeading, endPoint: .bottomTrailing)
                     Image(systemName: "gamecontroller.fill")
@@ -824,7 +830,7 @@ struct FirstLaunchSetupView: View {
     @StateObject private var state = SetupWizardState()
     let onComplete: () -> Void
     let onLater: () -> Void
-    private let stepNames = ["Welcome", "Xcode", "Python", "prod.keys", "NXNative", "Ready"]
+    private let stepNames = ["Welcome", "Xcode", "Python", "prod.keys", "NXNative", "Controller", "Ready"]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -841,6 +847,7 @@ struct FirstLaunchSetupView: View {
                 case 2: pythonStep
                 case 3: keysStep
                 case 4: engineStep
+                case 5: ConsoleControllerSetup { state.step += 1 }
                 default: summary
                 }
             }
@@ -854,7 +861,9 @@ struct FirstLaunchSetupView: View {
                         
                 }
                 if state.step < stepNames.count - 1 {
-                    Button(state.step == 0 ? "Get Started" : "Continue") { state.step += 1 }.buttonStyle(.borderedProminent)
+                    Button(state.step == 0 ? "Get Started" : state.step == 5 ? "Later" : "Continue") {
+                        state.step += 1
+                    }.buttonStyle(.borderedProminent)
                         
                 } else {
                     Button("Open NXManager", action: onComplete).buttonStyle(.borderedProminent)
@@ -1297,6 +1306,7 @@ struct ControllerView: View {
     @State private var selectedGameID = ""
     @State private var selectedHIDControllerID = ""
     @State private var profilePendingDeletion: ControllerMappingProfile?
+    @State private var showConsoleSetup = false
     @FocusState private var profileNameFocused: Bool
 
     private var gamesForMapping: [Game] { model.games.filter { $0.titleID != nil || $0.hasBasePackage } }
@@ -1323,7 +1333,8 @@ struct ControllerView: View {
     }
 
     private func profileSourceGameName(_ profile: ControllerMappingProfile) -> String {
-        model.games.first { $0.titleID?.caseInsensitiveCompare(profile.gameTitleID) == .orderedSame }?.name
+        if profile.isConsoleOnly { return "Console Mode" }
+        return model.games.first { $0.titleID?.caseInsensitiveCompare(profile.gameTitleID) == .orderedSame }?.name
             ?? profile.gameTitleID
     }
 
@@ -1361,6 +1372,7 @@ struct ControllerView: View {
                 }
             }
             Section("Console Menu Mapping") {
+                Button("Set Up Console Controls…") { showConsoleSetup = true }
                 Picker("Profile for Console Mode", selection: $state.consoleMenuProfileID) {
                     Text("Default controller mapping").tag("")
                     ForEach(state.profiles) { profile in
@@ -1369,10 +1381,19 @@ struct ControllerView: View {
                 }
                 .disabled(state.profiles.isEmpty)
                 
-                Text(state.consoleMenuProfileID.isEmpty
-                     ? "Choose a saved raw-HID profile to use its A and B assignments for Console Mode. This setting is independent of each game’s profile. GameController devices keep Apple’s native mapping."
-                     : "The selected raw-HID profile’s A assignment confirms and B assignment goes back in Console Mode. Its per-game mapping remains unchanged.")
+                Text("Choose the raw HID profile for menu navigation. Controllers recognized by macOS use their native mapping.")
                     .font(.caption).foregroundStyle(.secondary)
+                ForEach(state.profiles.filter(\.isConsoleOnly)) { profile in
+                    HStack {
+                        Text(profile.name)
+                        Spacer()
+                        Button(role: .destructive) { profilePendingDeletion = profile } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Delete \(profile.name)")
+                    }
+                }
             }
             Section("Apply a Saved Profile") {
                 Text("Choose the game to configure, then apply any saved raw-HID profile. Applying copies its button map to that game’s NXNative env.txt.")
@@ -1393,10 +1414,11 @@ struct ControllerView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
 
-                    if state.profiles.isEmpty {
+                    let gameProfiles = state.profiles.filter { !$0.isConsoleOnly }
+                    if gameProfiles.isEmpty {
                         ContentUnavailableView("No Saved Profiles", systemImage: "gamecontroller", description: Text("Create one below by calibrating a connected raw-HID controller."))
                     } else {
-                        ForEach(state.profiles) { profile in
+                        ForEach(gameProfiles) { profile in
                             HStack(spacing: 12) {
                                 Image(systemName: "gamecontroller.fill").foregroundStyle(.secondary)
                                 VStack(alignment: .leading, spacing: 3) {
@@ -1510,6 +1532,14 @@ struct ControllerView: View {
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in state.refresh(discoverWireless: false) }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in state.refresh(discoverWireless: false) }
         .onDisappear { state.cancelCalibration() }
+        .sheet(isPresented: $showConsoleSetup, onDismiss: { state.loadProfiles() }) {
+            VStack(alignment: .leading, spacing: 18) {
+                ConsoleControllerSetup { showConsoleSetup = false }
+                HStack { Spacer(); Button("Done") { showConsoleSetup = false }.keyboardShortcut(.cancelAction) }
+            }
+            .padding(28)
+            .frame(width: 520, height: 360)
+        }
         .confirmationDialog("Delete saved controller profile?", isPresented: Binding(
             get: { profilePendingDeletion != nil },
             set: { if !$0 { profilePendingDeletion = nil } }
@@ -1528,6 +1558,163 @@ struct ControllerView: View {
         guard !values.isEmpty else { return current }
         let index = values.firstIndex(of: current) ?? -1
         return values[(index + 1) % values.count]
+    }
+}
+
+@MainActor private final class ConsoleMenuSetupState: ObservableObject {
+    @Published private(set) var device: ControllerListState.DetectedController?
+    @Published private(set) var inputs: [String: CapturedHIDInput] = [:]
+    @Published private(set) var complete = false
+    @Published private(set) var message: String?
+    private let capture = RawHIDControllerCapture()
+    private let steps = ["A", "B"] + ControllerNavigationInput.directions.map(\.name)
+
+    var nextStep: String? { complete ? nil : steps.first { inputs[$0] == nil } }
+    var canUseStandardDirections: Bool { inputs["A"] != nil && inputs["B"] != nil }
+
+    func start(_ device: ControllerListState.DetectedController) {
+        cancel()
+        do {
+            try capture.start(vendorID: device.vendorID, productID: device.productID,
+                              locationID: device.locationID) { [weak self] input in
+                self?.record(input)
+            }
+            self.device = device
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+
+    private func record(_ input: CapturedHIDInput) {
+        guard let step = nextStep, let digital = ControllerNavigationInput.DigitalInput(input) else { return }
+        if !canUseStandardDirections && input.kind != .button { return }
+        if inputs.values.contains(where: { ControllerNavigationInput.DigitalInput($0) == digital }) {
+            message = "That input is already assigned. Press the requested control."
+            return
+        }
+        // Ignore diagonal positions while calibrating a standard eight-way D-pad.
+        if case .hat(let position) = digital, input.logicalMax - input.logicalMin >= 7,
+           !position.isMultiple(of: 2) { return }
+        inputs[step] = input
+        message = nil
+        if nextStep == nil { finish() }
+    }
+
+    func useStandardDirections() {
+        guard canUseStandardDirections else { return }
+        inputs = inputs.filter { $0.key == "A" || $0.key == "B" }
+        finish()
+    }
+
+    private func finish() {
+        capture.stop()
+        complete = true
+    }
+
+    func cancel() {
+        capture.stop()
+        device = nil
+        inputs = [:]
+        complete = false
+        message = nil
+    }
+
+    func save() -> Bool {
+        guard complete, let device, let accept = inputs["A"], let back = inputs["B"] else { return false }
+        let profile = ControllerMappingProfile(id: UUID().uuidString, name: "\(device.name) · Console",
+            gameTitleID: "", controllerName: device.name, controllerID: device.id, createdAt: Date(),
+            buttonUsages: ["A": String(accept.usage), "B": String(back.usage)],
+            capturedInputs: inputs.reduce(into: [:]) { $0["button.\($1.key)"] = $1.value },
+            compatibility: [:])
+        do {
+            _ = try ControllerProfileStore.save(profile, to: ControllerProfileStore.fileURL())
+            UserDefaults.standard.set(profile.id, forKey: "consoleMenuProfileID")
+            return true
+        } catch {
+            message = error.localizedDescription
+            return false
+        }
+    }
+}
+
+private struct ConsoleControllerSetup: View {
+    @StateObject private var setup = ConsoleMenuSetupState()
+    @State private var devices: [ControllerListState.DetectedController] = []
+    @State private var selectedID = ""
+    let onComplete: () -> Void
+
+    private var selectedDevice: ControllerListState.DetectedController? {
+        devices.first { $0.id == selectedID }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Set Up Console Controls").font(.title2.bold())
+            if let device = setup.device {
+                Label(device.name, systemImage: "gamecontroller")
+                if let step = setup.nextStep {
+                    ProgressView(value: Double(setup.inputs.count), total: 6)
+                    Text(instruction(for: step)).font(.headline)
+                    HStack {
+                        Button("Cancel Calibration") { setup.cancel() }
+                        if setup.canUseStandardDirections {
+                            Button("Use Standard Directions") { setup.useStandardDirections() }
+                        }
+                    }
+                } else {
+                    Label("Controller mapping ready", systemImage: "checkmark.circle.fill")
+                    HStack {
+                        Button("Start Again") { setup.start(device) }
+                        Button("Save Console Mapping") { if setup.save() { onComplete() } }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+            } else if devices.isEmpty {
+                Label("No controller detected", systemImage: "gamecontroller").foregroundStyle(.secondary)
+                Text("Connect a USB controller or pair one in macOS Bluetooth settings.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Picker("Controller", selection: $selectedID) {
+                    ForEach(devices) { device in
+                        Text("\(device.name) · \(device.isGameController ? "macOS mapping" : device.transport)").tag(device.id)
+                    }
+                }
+                if selectedDevice?.isGameController == true {
+                    Text("macOS provides the mapping. Use the left stick or D-pad to move, A to confirm, and B to go back.")
+                        .foregroundStyle(.secondary)
+                    Button("Use This Controller", action: onComplete).buttonStyle(.borderedProminent)
+                } else if let selectedDevice {
+                    Text("Assign Confirm, Back, and the D-pad for NXManager’s Console Mode.")
+                        .foregroundStyle(.secondary)
+                    Button("Calibrate Controller") { setup.start(selectedDevice) }.buttonStyle(.borderedProminent)
+                }
+            }
+            if let message = setup.message {
+                Text(message).foregroundStyle(.orange).font(.callout)
+            }
+            Spacer(minLength: 0)
+        }
+        .onAppear(perform: refresh)
+        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in refresh() }
+        .onDisappear { setup.cancel() }
+    }
+
+    private func refresh() {
+        let detected = ControllerListState.detectedControllers().sorted { $0.id < $1.id }
+        guard devices != detected else { return }
+        devices = detected
+        if let device = setup.device, !setup.complete, !detected.contains(where: { $0.id == device.id }) {
+            setup.cancel()
+        }
+        if !detected.contains(where: { $0.id == selectedID }) { selectedID = detected.first?.id ?? "" }
+    }
+
+    private func instruction(for step: String) -> String {
+        switch step {
+        case "A": return "Press the button you want to use for Confirm."
+        case "B": return "Press the button you want to use for Back."
+        default: return "Press D-pad \(step.lowercased())."
+        }
     }
 }
 
@@ -1712,6 +1899,8 @@ struct ControllerView: View {
 
     func loadProfiles() {
         profiles = ControllerProfileStore.load(from: profileURL)
+        let storedMenuProfileID = UserDefaults.standard.string(forKey: "consoleMenuProfileID") ?? ""
+        if storedMenuProfileID != consoleMenuProfileID { consoleMenuProfileID = storedMenuProfileID }
         if !consoleMenuProfileID.isEmpty && !profiles.contains(where: { $0.id == consoleMenuProfileID }) {
             consoleMenuProfileID = ""
         }
@@ -1973,12 +2162,12 @@ struct ControllerView: View {
     private var directionPads: [ObjectIdentifier: Int] = [:]
     private var rawCapture: RawHIDControllerCapture?
     private var rawControllerID: String?
-    private var rawAxisDirections: [String: Int] = [:]
+    private var rawAxisDirections: [Int: Int] = [:]
     private var rawButtonStates: [Int: Bool] = [:]
     private var menuProfileID: String?
-    private var menuButtonUsages: [String: String] = [:]
+    private var selectedMenuProfile: ControllerMappingProfile?
+    private var rawMenuProfile: ControllerMappingProfile?
     private var rawHatDirection = -1
-    private var discoveryTimer: Timer?
     private var active = false
     private var lastNavigationMove: (direction: Int, uptime: TimeInterval)?
     private var lastMenuAction: (action: ControllerNavigationInput.ButtonAction, uptime: TimeInterval)?
@@ -1986,8 +2175,6 @@ struct ControllerView: View {
     func setActive(_ active: Bool) {
         guard self.active != active else { return }
         self.active = active
-        discoveryTimer?.invalidate()
-        discoveryTimer = nil
         guard active else {
             rawCapture?.stop()
             rawCapture = nil
@@ -1997,12 +2184,11 @@ struct ControllerView: View {
             rawButtonStates.removeAll()
             rawHatDirection = -1
             directionPads.removeAll()
+            lastNavigationMove = nil
+            lastMenuAction = nil
             return
         }
         refresh()
-        discoveryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refresh() }
-        }
     }
 
     func refresh() {
@@ -2023,10 +2209,7 @@ struct ControllerView: View {
         if let gamepad = controller.extendedGamepad {
             configureDirectionPad(gamepad.dpad)
             configureDirectionPad(gamepad.leftThumbstick)
-            configureDirectionPad(gamepad.rightThumbstick)
             configureButton(gamepad.buttonA, accepts: true)
-            configureButton(gamepad.buttonX, accepts: true)
-            configureButton(gamepad.buttonY, accepts: true)
             configureButton(gamepad.buttonB, accepts: false)
         } else if let gamepad = controller.gamepad {
             configureDirectionPad(gamepad.dpad)
@@ -2080,21 +2263,23 @@ struct ControllerView: View {
     }
 
     private func refreshRawCapture() {
+        let devices = ControllerListState.detectedControllers()
+            .filter { !$0.isGameController }.sorted { $0.id < $1.id }
+        let preferred = selectedMenuProfile.flatMap { profile in
+            devices.first(where: { $0.id == profile.controllerID })
+                ?? devices.first(where: { $0.name == profile.controllerName })
+        }
+        rawHIDControllerDetected = !devices.isEmpty
         guard active else { return }
-        // Keep a raw HID path even when GameController also recognizes the
-        // device. Some Switch controllers report only part of their controls
-        // through GameController, while the HID interface still exposes D-pad
-        // and face-button events.
-        guard let device = ControllerListState.detectedControllers(includeGameControllerMatches: true)
-            .first(where: { !$0.isGameController }) else {
-            rawHIDControllerDetected = false
+        guard let device = preferred ?? devices.first else {
             rawCapture?.stop()
             rawCapture = nil
             rawControllerID = nil
+            rawMenuProfile = nil
             rawCaptureIssue = nil
             return
         }
-        rawHIDControllerDetected = true
+        rawMenuProfile = device.id == preferred?.id ? selectedMenuProfile : nil
         guard device.id != rawControllerID else { return }
         rawCapture?.stop()
         let capture = RawHIDControllerCapture()
@@ -2111,52 +2296,52 @@ struct ControllerView: View {
         } catch {
             rawCapture = nil
             rawControllerID = nil
-            rawCaptureIssue = "Manette HID indisponible : \(error.localizedDescription)"
+            rawCaptureIssue = error.localizedDescription
         }
     }
 
     private func handleRawInput(_ input: CapturedHIDInput) {
         if input.kind == .button {
-            refreshMenuProfile()
-            // NXNative documents A=2/B=1 as its 8BitDo D-input default;
-            // a saved controller profile overrides those usage numbers.
-            let acceptUsage = Int(menuButtonUsages["A"] ?? "2") ?? 2
-            let backUsage = Int(menuButtonUsages["B"] ?? "1") ?? 1
             let pressed = input.value > 0
             let wasPressed = rawButtonStates[input.usage, default: false]
             rawButtonStates[input.usage] = pressed
-            if pressed && !wasPressed,
-               let action = ControllerNavigationInput.buttonAction(usage: input.usage,
-                                                                   acceptUsage: acceptUsage,
-                                                                   backUsage: backUsage) {
-                emitMenuAction(action)
+            guard pressed, !wasPressed else { return }
+            if let direction = ControllerNavigationInput.mappedDirection(for: .button(input.usage), in: rawMenuProfile) {
+                emitMove(direction)
+            } else {
+                let accept = Int(rawMenuProfile?.buttonUsages["A"] ?? "") ?? 2
+                let back = Int(rawMenuProfile?.buttonUsages["B"] ?? "") ?? 1
+                if let action = ControllerNavigationInput.buttonAction(usage: input.usage, acceptUsage: accept, backUsage: back) {
+                    emitMenuAction(action)
+                }
             }
             return
         }
-        if input.kind == .hat, input.page == 0x01, input.usage == 0x39 {
+        if input.kind == .hat {
             let offset = Int(input.value) - input.logicalMin
-            let direction: Int
-            switch offset {
-            case 0: direction = -1         // up
-            case 1, 2: direction = 2       // up-right, right
-            case 3, 4: direction = 1       // down-right, down
-            case 5, 6: direction = -2      // down-left, left
-            case 7: direction = -1        // up-left
-            default: direction = 0         // centered
-            }
-            if offset != rawHatDirection, direction != 0 { emitMove(direction) }
+            guard offset != rawHatDirection else { return }
             rawHatDirection = offset
+            if let direction = ControllerNavigationInput.mappedDirection(for: .hat(offset), in: rawMenuProfile) {
+                emitMove(direction)
+                return
+            }
+            let hasMappedHat = ControllerNavigationInput.directions.contains {
+                rawMenuProfile?.capturedInputs["button.\($0.name)"]?.kind == .hat
+            }
+            // With a calibrated hat, unmapped offsets are intermediate directions or neutral.
+            guard !hasMappedHat, case .hat = ControllerNavigationInput.DigitalInput(input) else { return }
+            let directions = input.logicalMax - input.logicalMin < 7
+                ? [-1, 2, 1, -2] : [-1, 2, 2, 1, 1, -2, -2, -1]
+            if directions.indices.contains(offset) { emitMove(directions[offset]) }
             return
         }
-        guard input.kind == .axis, input.page == 0x01, (0x30...0x35).contains(input.usage) else { return }
-        let horizontal = input.usage == 0x30 || input.usage == 0x32 || input.usage == 0x33
-        guard let direction = ControllerNavigationInput.direction(value: input.value,
+        guard input.kind == .axis, input.page == 0x01, (0x30...0x31).contains(input.usage),
+              let direction = ControllerNavigationInput.direction(value: input.value,
                                                                   logicalMin: input.logicalMin,
                                                                   logicalMax: input.logicalMax,
-                                                                  horizontal: horizontal) else { return }
-        let key = "\(input.page):\(input.usage)"
-        let previous = rawAxisDirections[key, default: 0]
-        rawAxisDirections[key] = direction
+                                                                  horizontal: input.usage == 0x30) else { return }
+        let previous = rawAxisDirections[input.usage, default: 0]
+        rawAxisDirections[input.usage] = direction
         if direction != 0 && direction != previous { emitMove(direction) }
     }
 
@@ -2164,12 +2349,8 @@ struct ControllerView: View {
         let selectedID = UserDefaults.standard.string(forKey: "consoleMenuProfileID") ?? ""
         guard selectedID != menuProfileID else { return }
         menuProfileID = selectedID
-        guard !selectedID.isEmpty else {
-            menuButtonUsages = [:]
-            return
-        }
-        menuButtonUsages = ControllerProfileStore.load(from: ControllerProfileStore.fileURL())
-            .first(where: { $0.id == selectedID })?.buttonUsages ?? [:]
+        selectedMenuProfile = selectedID.isEmpty ? nil : ControllerProfileStore.load(from: ControllerProfileStore.fileURL())
+            .first(where: { $0.id == selectedID })
     }
 }
 
@@ -2325,13 +2506,11 @@ struct SettingsView: View {
 private struct CoverArtwork: View {
     let path: String
     let size: CGFloat
-    let cropTransparentMargins: Bool
-
     var body: some View {
         ZStack {
             Color.black.opacity(0.08)
-            AsyncArtwork(path: path, maxPixelSize: Int(size * 2), cropTransparentMargins: cropTransparentMargins)
-                .aspectRatio(contentMode: .fit)
+            AsyncArtwork(path: path, maxPixelSize: Int(size * 2), cropTransparentMargins: true,
+                         cropApplicationIcon: Game.isApplicationIcon(at: path), contentMode: .fill)
                 .frame(width: size, height: size)
         }
         .frame(width: size, height: size)
@@ -2367,8 +2546,7 @@ private struct GameLibraryTile: View {
             VStack(alignment: .leading, spacing: 8) {
                 Group {
                     if let path = game.displayCoverPath {
-                        CoverArtwork(path: path, size: size,
-                                     cropTransparentMargins: URL(fileURLWithPath: path).lastPathComponent.hasSuffix("-icon.png"))
+                        CoverArtwork(path: path, size: size)
                     } else {
                         ZStack {
                             Color(nsColor: .underPageBackgroundColor)
@@ -2389,7 +2567,7 @@ private struct GameLibraryTile: View {
 
                 Text(game.name)
                     .font(.system(size: 13, weight: .medium))
-                    .lineLimit(2)
+                    .lineLimit(2, reservesSpace: true)
                     .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(.primary)
                     .frame(width: size, alignment: .leading)
@@ -2409,7 +2587,7 @@ private struct GameLibraryTile: View {
         .controllerNavigable(id: "games.card.\(game.id)", order: navigationOrder,
                              revision: "\(game.name)|\(game.allCompiledApps.count)|\(game.lastBuildStatus ?? "none")",
                              row: navigationRow, column: navigationColumn,
-                             cornerRadius: 10, action: action)
+                             cornerRadius: 10, enabled: consoleMode, action: action)
     }
 
     private var statusLabel: String {
@@ -2450,11 +2628,43 @@ struct GameDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var confirmFullDeletion = false
     @State private var titleDraft = ""
+    @State private var showPlayback: Bool
+    @State private var playbackDraft: [String: String]
+
+    init(game: Game, showPlayback: Bool = false) {
+        self.game = game
+        _showPlayback = State(initialValue: showPlayback)
+        _playbackDraft = State(initialValue: game.playbackSettings)
+    }
 
     private var current: Game { model.games.first(where: { $0.id == game.id }) ?? game }
     private var isBuildingCurrentGame: Bool { model.buildGameID == current.id }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack {
+                Text(current.name).font(.headline).lineLimit(1)
+                Spacer()
+                Picker("Game details tab", selection: $showPlayback) {
+                    Label("Details", systemImage: "info.circle").tag(false)
+                    Label("Playback", systemImage: "slider.horizontal.3").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 260)
+            }
+
+            if showPlayback {
+                GamePlaybackView(game: current, draft: $playbackDraft) { dismiss() }
+            } else {
+                details
+            }
+        }
+        .padding(28)
+        .frame(minWidth: 900, idealWidth: 1040, maxWidth: 1200, minHeight: 560, idealHeight: 620)
+    }
+
+    private var details: some View {
         VStack(alignment: .leading, spacing: 12) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -2621,8 +2831,6 @@ struct GameDetailView: View {
         } message: {
             Text(model.fullDeletionSummary(for: current))
         }
-        .padding(32)
-        .frame(minWidth: 900, idealWidth: 1040, maxWidth: 1200, minHeight: 560, idealHeight: 620)
         .onAppear { titleDraft = current.name }
     }
 
